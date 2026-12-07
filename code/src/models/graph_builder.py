@@ -1,0 +1,118 @@
+# -*- coding: utf-8 -*-
+"""
+逐频段三合一邻接矩阵构建。
+
+A_f = α1·A_prior + α2·A_FC + α3·A_learn
+
+- A_prior : RGNN 论文的 SEED 电极先验图（62×62，从 LibEER 的
+            SEED_RGNN_ADJACENCY_MATRIX 导出，见 seed_adj_rgnn.npy）
+- A_FC    : 试次内跨时间窗的皮尔逊相关，top-k 稀疏化
+- A_learn : 由逐窗节点特征生成的动态图（softmax(E Eᵀ/√d)），
+            按 graph_stride 降采样以控制显存
+
+三个融合系数 α 可学习（softmax 归一化）。
+"""
+from __future__ import annotations
+
+import os
+import numpy as np
+import torch
+import torch.nn as nn
+
+
+def _topk_sparsify(a: torch.Tensor, k: int) -> torch.Tensor:
+    """a: (..., C, C)，每行只保留 top-k"""
+    k = min(k, a.size(-1))
+    vals, idx = a.topk(k, dim=-1)
+    out = torch.zeros_like(a)
+    out.scatter_(-1, idx, vals)
+    return out
+
+
+class TriFactorGraph(nn.Module):
+    def __init__(
+        self,
+        n_channels: int = 62,
+        n_bands: int = 5,
+        d_node: int = 16,
+        topk: int = 10,
+        fc_topk: int | None = None,
+        graph_topk: int | None = None,
+        graph_stride: int = 5,
+        prior_path: str | None = None,
+        eps: float = 1e-8,
+    ):
+        super().__init__()
+        self.n_channels = n_channels
+        self.n_bands = n_bands
+        self.fc_topk = topk if fc_topk is None else fc_topk
+        self.graph_topk = topk if graph_topk is None else graph_topk
+        self.stride = graph_stride
+        self.eps = eps
+
+        # ---- 先验图：行归一化，对角线置 1 ----
+        if prior_path is None:
+            prior_path = os.path.join(os.path.dirname(__file__), "..", "data", "seed_adj_rgnn.npy")
+        prior = np.load(prior_path).astype(np.float32)
+        prior = np.abs(prior)
+        np.fill_diagonal(prior, 1.0)
+        prior = prior / (prior.sum(axis=1, keepdims=True) + 1e-8)
+        self.register_buffer("prior", torch.from_numpy(prior), persistent=False)
+
+        # ---- 可学习部分 ----
+        self.node_emb = nn.Parameter(torch.randn(n_bands, n_channels, d_node) * 0.1)
+        self.feat_mlp = nn.Sequential(
+            nn.Linear(1, d_node), nn.GELU(), nn.Linear(d_node, d_node)
+        )
+        self.alpha = nn.Parameter(torch.ones(3) / 3.0)
+
+    def forward(self, x_band: torch.Tensor, band_idx: int, fc: torch.Tensor | None = None):
+        """
+        x_band: (B, T, C) 单个频段的逐窗 DE 特征
+        fc    : (B, C, C) 可选，试次级功能连接（窗口级训练时由外部传入，
+                避免用很短的片段估计 FC 导致噪声）
+        返回：
+            A_full : (B, T, C, C)  行归一化后的最终邻接（按 stride 重复展开）
+            A_learn: (B, Tg, C, C) 可学习动态图（正则项用）
+        """
+        B, T, C = x_band.shape
+
+        # ---- A_FC：优先用外部传入的试次级 FC ----
+        if fc is None:
+            xc = x_band - x_band.mean(dim=1, keepdim=True)
+            std = xc.std(dim=1, unbiased=False) + self.eps          # (B, C)
+            cov = torch.bmm(xc.transpose(1, 2), xc) / max(T - 1, 1)  # (B, C, C)
+            fc = cov / (std.unsqueeze(2) * std.unsqueeze(1))
+            fc = torch.relu(fc)
+            if self.fc_topk > 0:
+                fc = _topk_sparsify(fc, self.fc_topk)
+        fc = fc / (fc.sum(dim=-1, keepdim=True) + self.eps)
+
+        # ---- A_learn：逐窗动态图（按 stride 降采样）----
+        xs = x_band[:, :: self.stride, :]                        # (B, Tg, C)
+        e = self.node_emb[band_idx].view(1, 1, C, -1) + self.feat_mlp(xs.unsqueeze(-1))
+        scores = torch.einsum("btid,btjd->btij", e, e) / (e.size(-1) ** 0.5)
+        if self.graph_topk > 0:
+            k = min(self.graph_topk, C)
+            vals, idx = scores.topk(k, dim=-1)
+            sparse = torch.full_like(scores, float("-inf"))
+            sparse.scatter_(-1, idx, vals)
+            scores = sparse
+        a_learn = torch.softmax(scores, dim=-1)                    # (B, Tg, C, C)
+
+        # ---- 融合 ----
+        alpha = torch.softmax(self.alpha, dim=0)
+        a = (
+            alpha[0] * self.prior.view(1, 1, C, C)
+            + alpha[1] * fc.unsqueeze(1)
+            + alpha[2] * a_learn
+        )
+        a = a / (a.sum(dim=-1, keepdim=True) + self.eps)
+
+        # 按 stride 展开回 T 个时间窗
+        if a.size(1) != T:
+            a_full = a.repeat_interleave(self.stride, dim=1)[:, :T]
+        else:
+            a_full = a
+        return a_full, a_learn
+

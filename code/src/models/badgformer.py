@@ -1,0 +1,119 @@
+# -*- coding: utf-8 -*-
+"""BADG-Former 主模型：逐频段三合一动态图 + 2 层 GCN + 频段共享 Transformer + 门控融合。"""
+from __future__ import annotations
+
+import torch
+import torch.nn as nn
+
+from .graph_builder import TriFactorGraph
+from .layers import GCNLayer, TemporalEncoder, BandFusion
+
+
+class BADGFormer(nn.Module):
+    def __init__(
+        self,
+        n_channels: int = 62,
+        n_bands: int = 5,
+        num_classes: int = 3,
+        d_node: int = 16,
+        gcn_hidden: int = 32,
+        gcn_layers: int = 2,
+        d_model: int = 64,
+        nhead: int = 4,
+        t_layers: int = 2,
+        dropout: float = 0.2,
+        topk: int = 10,
+        fc_topk: int | None = None,
+        graph_topk: int | None = None,
+        graph_stride: int = 5,
+        prior_path: str | None = None,
+        use_graph: bool = True,
+        band_fusion: str = "gate",
+    ):
+        super().__init__()
+        self.n_bands = n_bands
+        self.use_graph = use_graph
+        self.graphs = TriFactorGraph(
+            n_channels=n_channels, n_bands=n_bands, d_node=d_node,
+            topk=topk, fc_topk=fc_topk, graph_topk=graph_topk,
+            graph_stride=graph_stride, prior_path=prior_path,
+        )
+        self.gcn_layers = gcn_layers
+        self.gcns = nn.ModuleList()
+        for _ in range(n_bands):
+            layers = nn.ModuleList()
+            dim = 1                     # 每个频段都从 1 维输入开始（不能跨频段复用）
+            for _l in range(gcn_layers):
+                layers.append(GCNLayer(dim, gcn_hidden, dropout=dropout))
+                dim = gcn_hidden
+            self.gcns.append(layers)
+
+        # 频段共享的时间编码器（轻量卖点）
+        self.temporal = TemporalEncoder(
+            in_dim=gcn_hidden, d_model=d_model, nhead=nhead,
+            num_layers=t_layers, dropout=dropout,
+        )
+        self.fusion = BandFusion(d_model, mode=band_fusion)
+
+        # 线性旁路：时间平均 DE -> 线性 -> 加到融合表示
+        # 作用：保证模型至少不劣于"均值特征 + 线性分类"的强基线
+        self.skip_proj = nn.Sequential(
+            nn.LayerNorm(n_channels * n_bands),
+            nn.Linear(n_channels * n_bands, d_model),
+        )
+
+        # 展平通道分支：GCN 输出不做通道平均，直接展平后投影
+        # 作用：保留空间模式（DGCNN 正是靠这一点强于均值池化）
+        self.flat_proj = nn.Sequential(
+            nn.LayerNorm(n_channels * gcn_hidden),
+            nn.Linear(n_channels * gcn_hidden, d_model),
+        )
+
+        self.classifier = nn.Sequential(
+            nn.Dropout(dropout), nn.Linear(d_model, num_classes)
+        )
+
+    def forward(self, x: torch.Tensor, fc: torch.Tensor | None = None,
+                return_aux: bool = False):
+        """
+        x : (B, T, C, F)
+        fc: (B, F, C, C) 可选，试次级功能连接（窗口级训练时用）
+        """
+        b, t, c, f = x.shape
+        zs, a_learns, flats = [], [], []
+        for bi in range(f):
+            fc_b = fc[:, bi] if fc is not None else None
+            if self.use_graph:
+                a_full, a_learn = self.graphs(x[..., bi], bi, fc=fc_b)
+            else:
+                a_full = torch.eye(c, device=x.device, dtype=x.dtype).view(1, 1, c, c)
+                a_full = a_full.expand(b, t, c, c)
+                a_learn = x.new_zeros((b, 1, c, c))
+            h = x[..., bi].unsqueeze(-1)          # (B,T,C,1)
+            for layer in self.gcns[bi]:
+                h = layer(h, a_full)              # (B,T,C,d)
+            # 展平通道分支：先在时间维平均，再展平所有通道
+            flats.append(h.mean(dim=1).reshape(b, -1))   # (B, C*d)
+            h = h.mean(dim=2)                     # 通道池化 -> (B,T,d)
+            z = self.temporal(h).mean(dim=1)      # (B,d_model)
+            zs.append(z)
+            a_learns.append(a_learn)
+
+        z = torch.stack(zs, dim=1)                # (B,F,d_model)
+        fused, gates = self.fusion(z)
+
+        # 线性旁路 + 展平通道分支
+        skip = x.mean(dim=1).reshape(b, -1)       # (B, C*F)
+        flat = torch.stack(flats, dim=0).mean(dim=0)   # (B, C*d)，跨频段平均
+        fused = fused + self.skip_proj(skip) + self.flat_proj(flat)
+
+        logits = self.classifier(fused)
+
+        if return_aux:
+            return logits, {
+                "band_gates": gates,
+                "a_learn": a_learns,
+                "features": fused,
+            }
+        return logits
+

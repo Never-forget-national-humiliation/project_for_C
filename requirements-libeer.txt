@@ -1,0 +1,41 @@
+# ============================================================
+# LibEER 专用环境 eeg_libeer（Python 3.9，必须独立，勿与主环境混装）
+#
+# 为什么必须 3.9：
+#   1. torch 1.13 只支持 Python <= 3.10
+#   2. scikit-learn 1.4.2 要求 Python >= 3.9
+#   3. LibEER/data_utils/load_data.py 第 4 行 `from symbol import trailer`
+#      —— symbol 模块在 Python 3.10 已被移除，3.10+ 直接 ImportError
+#
+# 安装顺序（重要）：
+#   1) pip install torch==1.13.0 torchaudio==0.13.0 -i 清华源
+#      —— PyPI 的 linux 轮子自带 cu117，无需 -f pytorch 源
+#      —— 不要用 torchvision==0.14.1 / torchaudio==0.13.1（它们对应 torch 1.13.1，会解析冲突）
+#   2) pip install -r requirements-libeer.txt
+#   3) pip install --no-deps braindecode==0.8.1
+#      —— 必须 --no-deps，否则 pip 会尝试升级 torch 到 2.x
+# ============================================================
+
+numpy==1.24.3
+scikit-learn==1.4.2
+scipy==1.9.3
+tqdm==4.66.4
+PyYAML==6.0.1
+torch_geometric==2.4.0
+
+# ⚠️ 以下是 LibEER 的 requirements.txt 遗漏、但源码实际 import 的包
+mne>=1.6
+mat73>=0.6
+xmltodict>=0.13
+pandas>=2.0
+matplotlib>=3.7
+
+# ⚠️ models/Models.py 会导入所有模型，其中 FBSTCNet 依赖这些：
+#    缺任何一个都会导致「跑 DGCNN 却报 skorch/braindecode 缺失」
+skorch==0.15.0
+tabulate
+docstring_inheritance
+torchinfo
+einops
+# braindecode==0.8.1 单独用 --no-deps 安装（见文件头说明）
+

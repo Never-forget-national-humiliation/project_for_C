@@ -1,0 +1,51 @@
+# ===== 数据：体积大，永远不进仓库，只在 AutoDL 数据盘或本地 datas/ =====
+data/
+!data/README.md
+
+
+# ===== 产物：结果、日志、检查点不进仓库 =====
+results/
+!results/README.md
+logs/
+!logs/README.md
+*.pth
+*.pt
+*.ckpt
+*.npy
+*.npz
+*.pkl
+
+# BADG-Former 自有的小型先验资源
+!code/src/data/
+!code/src/data/*.py
+!code/src/data/seed_adj_rgnn.npy
+
+# ===== Python =====
+__pycache__/
+*.py[cod]
+*.so
+.venv/
+venv/
+.ipynb_checkpoints/
+
+# ===== 编辑器 / 系统 =====
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# ===== 打包产物 =====
+*.zip
+*.pdf
+
+# ===== 第三方基线源码不进入本项目归档 =====
+code/baselines/
+
+# ===== 本地敏感配置 =====
+.env
+*.key
+*.pem
+
+# ===== 本地代理运行状态 =====
+.claude/
+
