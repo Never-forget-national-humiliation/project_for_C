@@ -50,11 +50,12 @@ class TriFactorGraph(nn.Module):
         self.stride = graph_stride
         self.eps = eps
 
-        # ---- 先验图：行归一化，对角线置 1 ----
+        # ---- 先验图：保留正相关，丢弃负相关；行归一化，对角线置 1 ----
         if prior_path is None:
             prior_path = os.path.join(os.path.dirname(__file__), "..", "data", "seed_adj_rgnn.npy")
         prior = np.load(prior_path).astype(np.float32)
-        prior = np.abs(prior)
+        # 不能用 abs：负相关边会被翻成最强正边。这里只保留正相关。
+        prior = np.clip(prior, 0.0, None)
         np.fill_diagonal(prior, 1.0)
         prior = prior / (prior.sum(axis=1, keepdims=True) + 1e-8)
         self.register_buffer("prior", torch.from_numpy(prior), persistent=False)
@@ -65,6 +66,8 @@ class TriFactorGraph(nn.Module):
             nn.Linear(1, d_node), nn.GELU(), nn.Linear(d_node, d_node)
         )
         self.alpha = nn.Parameter(torch.ones(3) / 3.0)
+        # 温度系数：初始 exp(1.0)≈2.72，让 A_learn 不再近似均匀
+        self.logit_scale = nn.Parameter(torch.tensor(1.0))
 
     def forward(self, x_band: torch.Tensor, band_idx: int, fc: torch.Tensor | None = None):
         """
@@ -72,8 +75,9 @@ class TriFactorGraph(nn.Module):
         fc    : (B, C, C) 可选，试次级功能连接（窗口级训练时由外部传入，
                 避免用很短的片段估计 FC 导致噪声）
         返回：
-            A_full : (B, T, C, C)  行归一化后的最终邻接（按 stride 重复展开）
-            A_learn: (B, Tg, C, C) 可学习动态图（正则项用）
+            A_full  : (B, T, C, C)  行归一化后的最终邻接（按 stride 重复展开）
+            A_learn : (B, Tg, C, C) 可学习动态图（softmax 后）
+            A_logits: (B, Tg, C, C) softmax 前的未归一化 logits（ℓ2,1 正则用）
         """
         B, T, C = x_band.shape
 
@@ -91,7 +95,9 @@ class TriFactorGraph(nn.Module):
         # ---- A_learn：逐窗动态图（按 stride 降采样）----
         xs = x_band[:, :: self.stride, :]                        # (B, Tg, C)
         e = self.node_emb[band_idx].view(1, 1, C, -1) + self.feat_mlp(xs.unsqueeze(-1))
-        scores = torch.einsum("btid,btjd->btij", e, e) / (e.size(-1) ** 0.5)
+        scores_logits = torch.einsum("btid,btjd->btij", e, e) / (e.size(-1) ** 0.5)
+        # 温度缩放：让可学习图变尖锐
+        scores = scores_logits * torch.exp(self.logit_scale)
         if self.graph_topk > 0:
             k = min(self.graph_topk, C)
             vals, idx = scores.topk(k, dim=-1)
@@ -114,5 +120,5 @@ class TriFactorGraph(nn.Module):
             a_full = a.repeat_interleave(self.stride, dim=1)[:, :T]
         else:
             a_full = a
-        return a_full, a_learn
+        return a_full, a_learn, scores_logits
 

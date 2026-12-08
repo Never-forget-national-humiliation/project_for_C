@@ -188,8 +188,11 @@ def main():
                     proto.update(aux["features"], y)
                     loss = loss + args.lambda_proto * proto(aux["features"], y)
                 if args.lambda_sparse > 0:
-                    loss = loss + args.lambda_sparse * sum(
-                        graph_sparsity_l21(a) for a in aux["a_learn"]) / len(aux["a_learn"])
+                    # ℓ2,1 必须作用在 softmax 前的 logits 上；作用在概率行上会奖励均匀
+                    a_sparse = aux.get("a_logits", [])
+                    if a_sparse:
+                        loss = loss + args.lambda_sparse * sum(
+                            graph_sparsity_l21(a) for a in a_sparse) / len(a_sparse)
                 if args.lambda_temporal > 0:
                     loss = loss + args.lambda_temporal * sum(
                         graph_temporal_smoothness(a) for a in aux["a_learn"]) / len(aux["a_learn"])

@@ -191,7 +191,7 @@ def main():
     n_params = sum(p.numel() for p in model.parameters())
 
     metrics = {
-        "model": "BADGFormer-SEG", "dataset": "SEED", "protocol": "loso",
+        "model": args.model, "dataset": "SEED", "protocol": "loso",
         "seed": args.seed, "seg_len": args.seg_len, "epochs": args.epochs,
         "per_subject": per_subject,
         "mean_acc": round(float(np.mean(accs)), 4),

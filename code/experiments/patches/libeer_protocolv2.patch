@@ -1,0 +1,434 @@
+--- a/DGCNN_train.py
++++ b/DGCNN_train.py
+@@ -76,6 +76,19 @@
+         setting = set_setting_by_args(args)
+     setup_seed(args.seed)
+     data, label, channels, feature_dim, num_classes = get_data(setting)
++
++    # Keep trial boundaries before merge_to_part flattens windows.
++    # This is needed for trial-level re-evaluation of window-level baselines.
++    sessions = range(len(data)) if setting.sessions is None else [i - 1 for i in setting.sessions]
++    trial_ids_by_subject = [[] for _ in range(len(data[0]))]
++    for si in sessions:
++        for subj_idx, subject in enumerate(data[si]):
++            for trial_idx, trial in enumerate(subject):
++                trial_ids_by_subject[subj_idx].extend(
++                    [f"{subj_idx + 1}_{trial_idx + 1}"] * len(trial)
++                )
++    trial_ids = [trial_ids_by_subject]
++
+     data, label = merge_to_part(data, label, setting)
+     device = torch.device(args.device)
+     best_metrics = []
+@@ -90,6 +103,7 @@
+                 print(f"train indexes:{train_indexes}, val indexes:{val_indexes}, test indexes:{test_indexes}")
+ 
+             test_sub_label = None
++            test_trial_ids = None
+ 
+             # record who each sample belong to
+             if setting.experiment_mode == "subject-independent":
+@@ -103,6 +117,11 @@
+                     test_sub_label.extend([i+1 for j in range(test_sub_count)])
+                 test_sub_label = np.array(test_sub_label)
+ 
++                # trial ids aligned with the flattened test windows
++                test_trial_ids = []
++                for idx in test_indexes:
++                    test_trial_ids.extend(trial_ids[0][idx])
++
+             # split train and test data by specified experiment mode
+             train_data, train_label, val_data, val_label, test_data, test_label = \
+                 index_to_data(data_i, label_i, train_indexes, test_indexes, val_indexes, args.keep_dim)
+@@ -119,10 +138,15 @@
+             optimizer = optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4, eps=1e-4)
+             criterion = nn.CrossEntropyLoss()
+             loss_func = NewSparseL2Regularization(0.01).to(device)
+-            output_dir = make_output_dir(args, "DGCNN")
++            base_output_dir = make_output_dir(args, "DGCNN")
++            if setting.experiment_mode == "subject-independent":
++                output_dir = base_output_dir / f"fold{ridx:02d}_test{test_indexes[0] + 1}"
++            else:
++                output_dir = base_output_dir
+             round_metric = train(model=model, dataset_train=dataset_train, dataset_val=dataset_val, dataset_test=dataset_test, device=device,
+                                  output_dir=output_dir, metrics=args.metrics, metric_choose=args.metric_choose, optimizer=optimizer,
+-                                 batch_size=args.batch_size, epochs=args.epochs, criterion=criterion, test_sub_label=test_sub_label, loss_func=loss_func, loss_param=model)
++                                 batch_size=args.batch_size, epochs=args.epochs, criterion=criterion, test_sub_label=test_sub_label,
++                                 test_trial_ids=test_trial_ids, loss_func=loss_func, loss_param=model)
+             # if sub indep, then return
+             best_metrics.append(round_metric)
+             if setting.experiment_mode == "subject-dependent":
+--- a/RGNN_train.py
++++ b/RGNN_train.py
+@@ -92,6 +92,18 @@
+         setting = set_setting_by_args(args)
+     setup_seed(args.seed)
+     data, label, channels, feature_dim, num_classes = get_data(setting)
++
++    # Keep trial boundaries before merge_to_part flattens windows.
++    sessions = range(len(data)) if setting.sessions is None else [i - 1 for i in setting.sessions]
++    trial_ids_by_subject = [[] for _ in range(len(data[0]))]
++    for si in sessions:
++        for subj_idx, subject in enumerate(data[si]):
++            for trial_idx, trial in enumerate(subject):
++                trial_ids_by_subject[subj_idx].extend(
++                    [f"{subj_idx + 1}_{trial_idx + 1}"] * len(trial)
++                )
++    trial_ids = [trial_ids_by_subject]
++
+     data, label = merge_to_part(data, label, setting)
+     device = torch.device(args.device)
+     best_metrics = []
+@@ -106,6 +118,7 @@
+                 print(f"train indexes:{train_indexes}, val indexes:{val_indexes}, test indexes:{test_indexes}")
+ 
+             test_sub_label = None
++            test_trial_ids = None
+ 
+             # record who each sample belong to
+             if setting.experiment_mode == "subject-independent":
+@@ -119,6 +132,10 @@
+                     test_sub_label.extend([i + 1 for j in range(test_sub_count)])
+                 test_sub_label = np.array(test_sub_label)
+ 
++                test_trial_ids = []
++                for idx in test_indexes:
++                    test_trial_ids.extend(trial_ids[0][idx])
++
+             # split train and test data by specified experiment mode
+             train_data, train_label, val_data, val_label, test_data, test_label = \
+                 index_to_data(data_i, label_i, train_indexes, test_indexes, val_indexes, args.keep_dim)
+@@ -144,9 +161,14 @@
+             # criterion = nn.KLDivLoss(reduction='sum')
+             criterion = nn.CrossEntropyLoss()
+             loss_func = SparseL1Regularization(0.01)
+-            output_dir = make_output_dir(args, "RGNN")
++            base_output_dir = make_output_dir(args, "RGNN")
++            if setting.experiment_mode == "subject-independent":
++                output_dir = base_output_dir / f"fold{ridx:02d}_test{test_indexes[0] + 1}"
++            else:
++                output_dir = base_output_dir
+             round_metric = train(model=model, dataset_train=dataset_train, dataset_val=dataset_val, dataset_test=dataset_test, edge_adj=edge_adj, device=device, output_dir=output_dir, metrics=args.metrics, optimizer=optimizer,
+-                                 batch_size=args.batch_size, epochs=args.epochs, criterion=criterion, test_sub_label=test_sub_label, loss_func=loss_func, loss_param=model.edge_weight)
++                                 batch_size=args.batch_size, epochs=args.epochs, criterion=criterion, test_sub_label=test_sub_label,
++                                 test_trial_ids=test_trial_ids, loss_func=loss_func, loss_param=model.edge_weight)
+             best_metrics.append(round_metric)
+             if setting.experiment_mode == "subject-dependent":
+                 subjects_metrics[rridx-1].append(round_metric)
+--- a/Trainer/training.py
++++ b/Trainer/training.py
+@@ -1,11 +1,14 @@
++import os
++
++import numpy as np
+ import torch
+ from torch.utils.data import DataLoader,RandomSampler, SequentialSampler
+ from tqdm import tqdm
+ 
+-from utils.metric import Metric
++from utils.metric import Metric, SubMetric
+ from utils.store import save_state
+ 
+-def train(model, dataset_train, dataset_val, dataset_test, device, output_dir="result/", metrics=None, metric_choose=None, optimizer=None, scheduler=None, batch_size=16, epochs=40, criterion=None, loss_func=None, loss_param=None):
++def train(model, dataset_train, dataset_val, dataset_test, device, output_dir="result/", metrics=None, metric_choose=None, optimizer=None, scheduler=None, batch_size=16, epochs=40, criterion=None, loss_func=None, loss_param=None, test_sub_label=None, test_trial_ids=None):
+     if metrics is None:
+         metrics = ['acc']
+     if metric_choose is None:
+@@ -24,6 +27,11 @@
+     data_loader_test = DataLoader(
+         dataset_test, sampler=sampler_test, batch_size=batch_size, num_workers=4
+     )
++    test_sub_label_loader = None
++    if test_sub_label is not None:
++        test_sub_label_loader = DataLoader(
++            test_sub_label, sampler=sampler_test, batch_size=batch_size, num_workers=4
++        )
+     model = model.to(device)
+     best_metric = {s: 0. for s in metrics}
+     for epoch in range(epochs):
+@@ -59,10 +67,29 @@
+                 best_metric[m] = metric_value[m]
+                 save_state(output_dir, model, optimizer, epoch+1, metric=m)
+     model.load_state_dict(torch.load(f"{output_dir}/checkpoint-best{metric_choose}")['model'])
+-    metric_value = evaluate(model, data_loader_test, device, metrics, criterion, loss_func, loss_param)
++    if test_sub_label is not None:
++        metric_value, test_logits, test_targets = sub_evaluate_with_logits(
++            model, data_loader_test, test_sub_label_loader, device,
++            metrics, criterion, loss_func, loss_param,
++        )
++    else:
++        metric_value, test_logits, test_targets = evaluate_with_logits(
++            model, data_loader_test, device, metrics, criterion, loss_func, loss_param,
++        )
+     for m in metrics:
+         print(f"best_val_{m}: {best_metric[m]:.2f}")
+         print(f"best_test_{m}: {metric_value[m]:.2f}")
++
++    if test_trial_ids is not None and len(test_trial_ids) != len(test_targets):
++        print(f"[警告] trial_ids 数量 {len(test_trial_ids)} 与测试样本数 {len(test_targets)} 不一致")
++    os.makedirs(str(output_dir), exist_ok=True)
++    np.savez(
++        os.path.join(str(output_dir), "test_predictions.npz"),
++        logits=test_logits,
++        labels=test_targets,
++        trial_ids=np.asarray(test_trial_ids) if test_trial_ids is not None else np.asarray([]),
++        test_sub_label=np.asarray(test_sub_label) if test_sub_label is not None else np.asarray([]),
++    )
+     return metric_value
+ 
+ @torch.no_grad()
+@@ -86,4 +113,68 @@
+         metric.update(torch.argmax(outputs, dim=1), targets, loss.item())
+ 
+     print("\033[34m eval state: " + metric.value())
+-    return metric.values
+\ No newline at end of file
++    return metric.values
++
++@torch.no_grad()
++def evaluate_with_logits(model, data_loader, device, metrics, criterion, loss_func, loss_param):
++    """Same as evaluate(), but also returns raw logits for trial-level aggregation."""
++    model.eval()
++    metric = Metric(metrics)
++    all_logits, all_targets = [], []
++    for idx, (samples, targets) in tqdm(enumerate(data_loader), total=len(data_loader),
++                                        desc=f"Evaluating : "):
++        samples = samples.to(device)
++        targets = targets.to(device)
++        outputs = model(samples)
++        loss = criterion(outputs, targets) + (0 if loss_func is None else loss_func(loss_param))
++        metric.update(torch.argmax(outputs, dim=1), targets, loss.item())
++        all_logits.append(outputs.cpu().numpy())
++        target_np = targets.cpu().numpy()
++        if target_np.ndim == 2:
++            target_np = target_np.argmax(axis=1)
++        all_targets.append(target_np)
++
++    print("\033[34m eval state: " + metric.value())
++    return metric.values, np.concatenate(all_logits), np.concatenate(all_targets)
++
++@torch.no_grad()
++def sub_evaluate(model, data_loader, sub_labels, device, metrics, criterion, loss_func, loss_param):
++    """Per-subject evaluation for subject-independent settings."""
++    model.eval()
++    metric = SubMetric(metrics)
++    for idx, ((samples, targets), sub_label) in tqdm(
++        enumerate(zip(data_loader, sub_labels)), total=len(data_loader),
++        desc=f"Evaluating (per-subject): ",
++    ):
++        samples = samples.to(device)
++        targets = targets.to(device)
++        outputs = model(samples)
++        loss = criterion(outputs, targets) + (0 if loss_func is None else loss_func(loss_param))
++        metric.update(torch.argmax(outputs, dim=1), targets, sub_label, loss.item())
++
++    print("\033[34m eval state: " + metric.value())
++    return metric.values
++
++@torch.no_grad()
++def sub_evaluate_with_logits(model, data_loader, sub_labels, device, metrics, criterion, loss_func, loss_param):
++    """Per-subject metrics plus raw logits for trial-level aggregation."""
++    model.eval()
++    metric = SubMetric(metrics)
++    all_logits, all_targets = [], []
++    for idx, ((samples, targets), sub_label) in tqdm(
++        enumerate(zip(data_loader, sub_labels)), total=len(data_loader),
++        desc=f"Evaluating (per-subject): ",
++    ):
++        samples = samples.to(device)
++        targets = targets.to(device)
++        outputs = model(samples)
++        loss = criterion(outputs, targets) + (0 if loss_func is None else loss_func(loss_param))
++        metric.update(torch.argmax(outputs, dim=1), targets, sub_label, loss.item())
++        all_logits.append(outputs.cpu().numpy())
++        target_np = targets.cpu().numpy()
++        if target_np.ndim == 2:
++            target_np = target_np.argmax(axis=1)
++        all_targets.append(target_np)
++
++    print("\033[34m eval state: " + metric.value())
++    return metric.values, np.concatenate(all_logits), np.concatenate(all_targets)
+\ No newline at end of file
+--- a/Trainer/graphTraining.py
++++ b/Trainer/graphTraining.py
+@@ -1,14 +1,17 @@
++import os
++
++import numpy as np
+ import torch
+ from torch.utils.data import DataLoader,RandomSampler, SequentialSampler
+ from torch_geometric.data import Data
+ from tqdm import tqdm
+ 
+-from utils.metric import Metric
++from utils.metric import Metric, SubMetric
+ from utils.store import save_state
+ 
+ 
+ # just add the graph data structure, prepared for RGNN ...
+-def train(model, dataset_train, dataset_val, dataset_test, edge_adj, device, output_dir, metrics=None, metric_choose=None, optimizer=None, scheduler=None, batch_size=16, epochs=40, criterion=None, loss_func=None, loss_param=None):
++def train(model, dataset_train, dataset_val, dataset_test, edge_adj, device, output_dir, metrics=None, metric_choose=None, optimizer=None, scheduler=None, batch_size=16, epochs=40, criterion=None, loss_func=None, loss_param=None, test_sub_label=None, test_trial_ids=None):
+     if metrics is None:
+         metrics = ['acc']
+     if metric_choose is None:
+@@ -27,6 +30,11 @@
+     data_loader_test = DataLoader(
+         dataset_test, sampler=sampler_test, batch_size=batch_size, num_workers=4
+     )
++    test_sub_label_loader = None
++    if test_sub_label is not None:
++        test_sub_label_loader = DataLoader(
++            test_sub_label, sampler=sampler_test, batch_size=batch_size, num_workers=4
++        )
+     # transform the edge_adj to edge_index(the torch_geometric requested structure)
+     edge_index = edge_adj.to_sparse()._indices()
+     model = model.to(device)
+@@ -65,10 +73,29 @@
+                 best_metric[m] = metric_value[m]
+                 save_state(output_dir, model, optimizer, epoch + 1, metric=m)
+     model.load_state_dict(torch.load(f"{output_dir}/checkpoint-best{metric_choose}")['model'])
+-    metric_value = evaluate(model, data_loader_test, edge_adj, device, metrics, criterion, loss_func, loss_param)
++    if test_sub_label is not None:
++        metric_value, test_logits, test_targets = sub_evaluate_with_logits(
++            model, data_loader_test, test_sub_label_loader, edge_adj, device,
++            metrics, criterion, loss_func, loss_param,
++        )
++    else:
++        metric_value, test_logits, test_targets = evaluate_with_logits(
++            model, data_loader_test, edge_adj, device, metrics, criterion, loss_func, loss_param,
++        )
+     for m in metrics:
+         print(f"best_val_{m}: {best_metric[m]:.2f}")
+         print(f"best_test_{m}: {metric_value[m]:.2f}")
++
++    if test_trial_ids is not None and len(test_trial_ids) != len(test_targets):
++        print(f"[警告] trial_ids 数量 {len(test_trial_ids)} 与测试样本数 {len(test_targets)} 不一致")
++    os.makedirs(str(output_dir), exist_ok=True)
++    np.savez(
++        os.path.join(str(output_dir), "test_predictions.npz"),
++        logits=test_logits,
++        labels=test_targets,
++        trial_ids=np.asarray(test_trial_ids) if test_trial_ids is not None else np.asarray([]),
++        test_sub_label=np.asarray(test_sub_label) if test_sub_label is not None else np.asarray([]),
++    )
+     return metric_value
+ 
+ @torch.no_grad()
+@@ -93,4 +120,54 @@
+         metric.update(torch.argmax(outputs, dim=1), targets, loss.item())
+ 
+     print("\033[34m eval state: " + metric.value())
+-    return metric.values
+\ No newline at end of file
++    return metric.values
++
++@torch.no_grad()
++def evaluate_with_logits(model, data_loader, edge_adj, device, metrics, criterion, loss_func, loss_param):
++    model.eval()
++    metric = Metric(metrics)
++    edge_index = edge_adj.to_sparse()._indices()
++    all_logits, all_targets = [], []
++    for idx, (samples, targets) in tqdm(enumerate(data_loader), total=len(data_loader),
++                                        desc=f"Evaluating : "):
++        samples = samples.to(device)
++        edge_index = edge_index.to(device)
++        targets = targets.to(device)
++        data = Data(x=samples, edge_index=edge_index, y=samples.shape[0])
++        outputs = model(data)
++        loss = criterion(outputs, targets) + (0 if loss_func is None else loss_func(loss_param))
++        metric.update(torch.argmax(outputs, dim=1), targets, loss.item())
++        all_logits.append(outputs.cpu().numpy())
++        target_np = targets.cpu().numpy()
++        if target_np.ndim == 2:
++            target_np = target_np.argmax(axis=1)
++        all_targets.append(target_np)
++
++    print("\033[34m eval state: " + metric.value())
++    return metric.values, np.concatenate(all_logits), np.concatenate(all_targets)
++
++@torch.no_grad()
++def sub_evaluate_with_logits(model, data_loader, sub_labels, edge_adj, device, metrics, criterion, loss_func, loss_param):
++    model.eval()
++    metric = SubMetric(metrics)
++    edge_index = edge_adj.to_sparse()._indices()
++    all_logits, all_targets = [], []
++    for idx, ((samples, targets), sub_label) in tqdm(
++        enumerate(zip(data_loader, sub_labels)), total=len(data_loader),
++        desc=f"Evaluating (per-subject): ",
++    ):
++        samples = samples.to(device)
++        edge_index = edge_index.to(device)
++        targets = targets.to(device)
++        data = Data(x=samples, edge_index=edge_index, y=samples.shape[0])
++        outputs = model(data)
++        loss = criterion(outputs, targets) + (0 if loss_func is None else loss_func(loss_param))
++        metric.update(torch.argmax(outputs, dim=1), targets, sub_label, loss.item())
++        all_logits.append(outputs.cpu().numpy())
++        target_np = targets.cpu().numpy()
++        if target_np.ndim == 2:
++            target_np = target_np.argmax(axis=1)
++        all_targets.append(target_np)
++
++    print("\033[34m eval state: " + metric.value())
++    return metric.values, np.concatenate(all_logits), np.concatenate(all_targets)
+\ No newline at end of file
+--- a/config/setting.py
++++ b/config/setting.py
+@@ -245,6 +245,24 @@
+                    split_type='leave-one-out', sessions=[1] if args.sessions is None else args.sessions,
+                    pr=args.pr, sr=args.sr, onehot=args.onehot, label_used=args.label_used)
+ 
++
++def seed_sub_independent_leave_one_out_val_setting(args):
++    """Strict source-only LOSO: inner validation subject comes from the 14 source subjects."""
++    if not args.dataset.startswith('seed'):
++        print('not using SEED dataset, please check your setting')
++        exit(1)
++    print("Using strict source-only SEED LOSO experiment mode,\n"
++          "For each outer fold, one subject is the test target, one source subject is held out "
++          "for validation, and the remaining 13 source subjects are used for training. "
++          "The target subject never participates in training, validation, checkpoint selection or early stopping.")
++    return Setting(dataset=args.dataset, dataset_path=args.dataset_path, pass_band=[args.low_pass, args.high_pass],
++                   extract_bands=None, time_window=args.time_window, overlap=args.overlap,
++                   sample_length=args.sample_length, stride=args.stride, seed=args.seed, feature_type=args.feature_type,
++                   only_seg=args.only_seg, experiment_mode="subject-independent", normalize=args.normalize,
++                   split_type='leave-one-out-val', sessions=[1] if args.sessions is None else args.sessions,
++                   pr=args.pr, sr=args.sr, onehot=args.onehot, label_used=args.label_used)
++
++
+ def seed_sub_independent_train_val_test_setting(args):
+     if not args.dataset.startswith('seed'):
+         print('not using SEED dataset, please check your setting')
+@@ -412,6 +430,7 @@
+     "seed_sub_dependent_front_back_setting": seed_sub_dependent_front_back_setting,
+     "seedv_sub_dependent_train_val_test_setting": seedv_sub_dependent_train_val_test_setting,
+     "seed_sub_independent_leave_one_out_setting": seed_sub_independent_leave_one_out_setting,
++    "seed_sub_independent_leave_one_out_val_setting": seed_sub_independent_leave_one_out_val_setting,
+     "seed_cross_session_setting": seed_cross_session_setting,
+     "deap_sub_independent_leave_one_out_setting": deap_sub_independent_leave_one_out_setting,
+     "deap_sub_dependent_10fold_setting": deap_sub_dependent_10fold_setting,
+--- a/data_utils/split.py
++++ b/data_utils/split.py
+@@ -54,6 +54,22 @@
+         loo = LeaveOneOut()
+         tts['train'] = [list(train_index) for train_index, _ in loo.split(label)]
+         tts['test'] = [list(test_index) for _, test_index in loo.split(label)]
++    elif setting.split_type == "leave-one-out-val":
++        # Strict source-only LOSO:
++        # - test: the held-out target subject
++        # - val: the smallest-index source subject (never the target)
++        # - train: the remaining 13 source subjects
++        loo = LeaveOneOut()
++        tts['train'] = []
++        tts['test'] = []
++        tts['val'] = []
++        for train_index, test_index in loo.split(label):
++            source_indices = sorted(int(i) for i in train_index)
++            val_index = source_indices[0]
++            inner_train = [i for i in source_indices if i != val_index]
++            tts['train'].append(inner_train)
++            tts['test'].append([int(i) for i in test_index])
++            tts['val'].append([val_index])
+     elif setting.split_type == "front-back":
+         if setting.front >= len(label):
+             print(f"using front-back split type and {setting.experiment_mode} experiment mode")

@@ -69,9 +69,12 @@ class PrototypeLoss(nn.Module):
         return (1.0 - cos[mask]).mean()
 
 
-def graph_sparsity_l21(a_learn: torch.Tensor) -> torch.Tensor:
-    """ℓ2,1 稀疏正则：||A||_{2,1} = Σ_i ||A_i,:||_2"""
-    return a_learn.pow(2).sum(dim=-1).sqrt().mean()
+def graph_sparsity_l21(a_logits: torch.Tensor) -> torch.Tensor:
+    """ℓ2,1 稀疏正则：作用在 softmax 前的未归一化 logits 上。
+
+    注意：不要作用在 softmax 后的概率行上，否则会奖励均匀分布，与稀疏目标相反。
+    """
+    return a_logits.pow(2).sum(dim=-1).sqrt().mean()
 
 
 def graph_temporal_smoothness(a_learn: torch.Tensor) -> torch.Tensor:

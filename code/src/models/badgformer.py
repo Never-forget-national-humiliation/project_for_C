@@ -39,6 +39,7 @@ class BADGFormer(nn.Module):
             graph_stride=graph_stride, prior_path=prior_path,
         )
         self.gcn_layers = gcn_layers
+        self.gcn_hidden = gcn_hidden
         self.gcns = nn.ModuleList()
         for _ in range(n_bands):
             layers = nn.ModuleList()
@@ -49,8 +50,11 @@ class BADGFormer(nn.Module):
             self.gcns.append(layers)
 
         # 频段共享的时间编码器（轻量卖点）
+        # 输入不再对通道取均值，而是保留 62 个电极的 GCN 输出后线性投影，
+        # 避免图分支对时间路径近似恒等。
+        self.node_proj = nn.Linear(n_channels * gcn_hidden, d_model)
         self.temporal = TemporalEncoder(
-            in_dim=gcn_hidden, d_model=d_model, nhead=nhead,
+            in_dim=d_model, d_model=d_model, nhead=nhead,
             num_layers=t_layers, dropout=dropout,
         )
         self.fusion = BandFusion(d_model, mode=band_fusion)
@@ -80,24 +84,27 @@ class BADGFormer(nn.Module):
         fc: (B, F, C, C) 可选，试次级功能连接（窗口级训练时用）
         """
         b, t, c, f = x.shape
-        zs, a_learns, flats = [], [], []
+        zs, a_learns, a_logits_list, flats = [], [], [], []
         for bi in range(f):
             fc_b = fc[:, bi] if fc is not None else None
             if self.use_graph:
-                a_full, a_learn = self.graphs(x[..., bi], bi, fc=fc_b)
+                a_full, a_learn, a_logits = self.graphs(x[..., bi], bi, fc=fc_b)
             else:
                 a_full = torch.eye(c, device=x.device, dtype=x.dtype).view(1, 1, c, c)
                 a_full = a_full.expand(b, t, c, c)
                 a_learn = x.new_zeros((b, 1, c, c))
+                a_logits = x.new_zeros((b, 1, c, c))
             h = x[..., bi].unsqueeze(-1)          # (B,T,C,1)
             for layer in self.gcns[bi]:
                 h = layer(h, a_full)              # (B,T,C,d)
             # 展平通道分支：先在时间维平均，再展平所有通道
             flats.append(h.mean(dim=1).reshape(b, -1))   # (B, C*d)
-            h = h.mean(dim=2)                     # 通道池化 -> (B,T,d)
-            z = self.temporal(h).mean(dim=1)      # (B,d_model)
+            # 时间分支保留通道维，不再对 62 个电极取均值
+            h_flat = h.reshape(b, t, c * self.gcn_hidden)
+            z = self.temporal(self.node_proj(h_flat)).mean(dim=1)  # (B,d_model)
             zs.append(z)
             a_learns.append(a_learn)
+            a_logits_list.append(a_logits)
 
         z = torch.stack(zs, dim=1)                # (B,F,d_model)
         fused, gates = self.fusion(z)
@@ -113,6 +120,7 @@ class BADGFormer(nn.Module):
             return logits, {
                 "band_gates": gates,
                 "a_learn": a_learns,
+                "a_logits": a_logits_list,
                 "features": fused,
             }
         return logits
