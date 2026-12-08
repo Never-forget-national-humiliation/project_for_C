@@ -69,12 +69,76 @@ class PrototypeLoss(nn.Module):
         return (1.0 - cos[mask]).mean()
 
 
-def graph_sparsity_l21(a_logits: torch.Tensor) -> torch.Tensor:
-    """ℓ2,1 稀疏正则：作用在 softmax 前的未归一化 logits 上。
+def graph_sparsity_l21(a: torch.Tensor) -> torch.Tensor:
+    """ℓ2,1 范数（行 ℓ2 的均值）。
 
-    注意：不要作用在 softmax 后的概率行上，否则会奖励均匀分布，与稀疏目标相反。
+    **保留仅为复现 codex 方案与做对照，本身不是稀疏正则。**
+
+    数学事实（C=62，行和为 1 的概率单纯形上）：
+
+    - 均匀行 ||a_i||_2 = 1/√62 ≈ 0.127，one-hot 行 = 1.000
+    - 所以"最小化"ℓ2,1 会把概率行推向**均匀**，与稀疏相反；
+    - 若作用在 logits 上，最小化同样把所有 logits 压到 0，
+      softmax 之后依然是均匀分布；
+    - 若已有硬 top-k 掩码，支撑集大小由 k 固定，ℓ2,1 无法再改变稀疏度，
+      只会缩小 logit 尺度，并被可学习的 ``logit_scale`` 反向抵消（退化）。
+
+    稀疏惩罚请用 :func:`graph_entropy` 或 :func:`graph_topk_tail_mass`，
+    见 :func:`graph_sparsity_penalty`。
     """
-    return a_logits.pow(2).sum(dim=-1).sqrt().mean()
+    return a.pow(2).sum(dim=-1).sqrt().mean()
+
+
+def graph_entropy(a_prob: torch.Tensor, eps: float = 1e-12) -> torch.Tensor:
+    """行熵（nats，按行取均值）。**最小化**它才使每行变尖。"""
+    p = a_prob.clamp_min(eps)
+    return -(p * p.log()).sum(dim=-1).mean()
+
+
+def graph_topk_tail_mass(a_prob: torch.Tensor, k: int = 10) -> torch.Tensor:
+    """top-k 之外的"尾部质量"，即 1 - Σ_{j∈topk} a_ij 的行均值。
+
+    最小化它 = 把概率质量集中到 k 条边上：既保证支撑集恰好是 k
+    （不会像熵最小化那样塌缩成单一 hub），又能给出可读的稀疏度数字。
+    值域 [0, 1-1/k]。
+    """
+    k = min(int(k), a_prob.size(-1))
+    vals, _ = a_prob.topk(k, dim=-1)
+    return (1.0 - vals.sum(dim=-1)).mean()
+
+
+def graph_sparsity_penalty(
+    mode: str,
+    a_logits: list[torch.Tensor] | None,
+    a_learn: list[torch.Tensor] | None,
+    k: int = 10,
+) -> torch.Tensor | None:
+    """统一的稀疏惩罚入口，跨频段取平均。
+
+    mode:
+        ``l21_logits`` : codex 方案（基线，不稀疏，仅用于对照）
+        ``l21_probs``  : ℓ2,1 作用在 softmax 概率上（同样不稀疏，对照）
+        ``entropy``    : 行熵最小化
+        ``topk_tail``  : top-k 尾部质量最小化（推荐）
+    """
+    if mode == "l21_logits":
+        items = a_logits or []
+        fn = graph_sparsity_l21
+    elif mode == "l21_probs":
+        items = a_learn or []
+        fn = graph_sparsity_l21
+    elif mode == "entropy":
+        items = a_learn or []
+        fn = graph_entropy
+    elif mode == "topk_tail":
+        items = a_learn or []
+        fn = lambda a: graph_topk_tail_mass(a, k=k)  # noqa: E731
+    else:
+        raise ValueError(f"未知 sparse mode: {mode}")
+    items = [a for a in items if a.numel() > 0]
+    if not items:
+        return None
+    return sum(fn(a) for a in items) / len(items)
 
 
 def graph_temporal_smoothness(a_learn: torch.Tensor) -> torch.Tensor:

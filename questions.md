@@ -16,9 +16,9 @@
 
 | ID | 差异点 | 类型 | 状态 |
 |---|---|---|---|
-| Q1 | ℓ2,1 改到 logits 上仍然不鼓励稀疏 | 数学分歧 | 已实现但标记待修正 |
+| Q1 | ℓ2,1 改到 logits 上仍然不鼓励稀疏 | 数学分歧 | 已实测确认方向相反（合成数据）；SEED 待验证 |
 | Q2 | 原文 `transpose(1,2).reshape` 的维度顺序有问题 | 实现细节 | 已按正确形状实现 |
-| Q3 | 温度系数只能锐化，不能真正稀疏 | 部分修复 | 待 top-k/熵正则对照 |
+| Q3 | 温度系数只能锐化，不能真正稀疏 | 部分修复 | 已加熵/top-k 惩罚，SEED 对照待跑 |
 | Q4 | 先验图 `clamp(min=0)` 与“保留符号”是两种方案 | 设计选择 | 待消融 |
 | Q5 | strict vs legacy 的差距远大于 2–5 点，但不能全部归因于 `val=test` | 实验证据 | 待分解 |
 | Q6 | 内层验证用 1 个还是 2 个源被试 | 协议选择 | 待消融 |
@@ -62,21 +62,40 @@ softmax 熵:
 
 - `graph_sparsity_l21` 已改为作用在 `a_logits`（softmax 前）。
 - 这只是按 Codex 原文实现，不等于已经实现“稀疏”。
-- R2 需要比较：
-  1. ℓ2,1 on logits（当前）
-  2. 熵最小化（`-H(A)`）
-  3. top-k 硬稀疏
-  4. 最大化 `||A_i||_2`
+- `objectives.py` 新增 `graph_sparsity_penalty(mode=...)`，可切换
+  `l21_logits` / `l21_probs` / `entropy` / `topk_tail` 四种惩罚；
+  `train_loso.py` 用 `--sparse-mode`、`--sparse-k` 选择。
+
+**实测证据（2026-12-8，合成数据，200 step，seed 2024）**
+
+脚本 `scripts/compare_graph_sparsity.py`，原始结果
+`docs/evidence/graph_sparsity_synthetic_20261208_2207.json`：
+
+```text
+none        λ=0    H_norm=0.9932  supp=28.80  top10=0.2107  scale=2.85
+hard_topk10 λ=0    H_norm=0.5557  supp= 9.99  top10=1.0000  scale=2.91
+l21_logits  λ=0.1  H_norm=1.0000  supp=29.74  top10=0.1620  scale=2.68
+l21_logits  λ=0.5  H_norm=1.0000  supp=29.74  top10=0.1620  scale=2.68   ← 与 λ=0.1 完全相同
+l21_probs   λ=0.1  H_norm=0.9996  supp=29.81  top10=0.1743  scale=2.50
+entropy     λ=0.1  H_norm=0.0923  supp= 2.12  top10=0.9988  scale=3.45
+topk_tail   λ=0.1  H_norm=0.1841  supp= 3.41  top10=0.9888  scale=3.30
+```
+
+- ℓ2,1 on logits：熵**升到 1.0000**（完全均匀）、支撑集**变大**，方向与"稀疏"相反；
+  λ 从 0.1 加到 0.5 指标一动不动，说明惩罚已被可学习温度 `logit_scale` 抵消。
+- ℓ2,1 on probs：同样推向均匀（0.9996），证实 Codex 前半句正确、但替代方案同样无效。
 
 **不知道**
 
-- 在完整 CE loss + 其他正则下，logits-ℓ2,1 是否仍会把图推向均匀；
-- 三种稀疏方案哪一个在 SEED LOSO 上最好；
-- 是否需要同时使用温度 + top-k + 熵正则。
+- 在真实 SEED LOSO 上，`entropy` / `topk_tail` / `hard_topk` 哪个准确率最好（未跑）；
+- 熵最小化把支撑集压到约 2 条边，是否已塌缩成"单 hub"、是否损害性能（未验证）；
+- `topk_tail(k=10)` 实测支撑集只有 3.4，**不保证恰好 k 条边**；若论文要写"最多 k 邻居"，
+  必须用硬 top-k，这一点需要 R2 消融确认。
 
 **状态**
 
-已实现但标记为待修正；不能把当前实现当作最终“稀疏正则”。
+- "ℓ2,1 on logits 是否仍推向均匀"这一疑问已由合成实验**确认**（是）。
+- 真实 SEED 上的方案选择仍未验证；当前 `--sparse-mode topk_tail` 只是临时默认值。
 
 ---
 
@@ -117,8 +136,9 @@ softmax 熵:
 **我的判断**
 
 - 温度系数可以让 softmax 更尖，但不产生精确的稀疏结构。
-- 当前只加了可学习温度 `logit_scale`，没有加 top-k 或熵正则。
-- 合成输入下熵从约 `0.991·ln62` 降到 `0.556·ln62`，确实更尖锐，但仍然稠密。
+- 当时只加了可学习温度 `logit_scale`；2026-12-8 已补上 `entropy` / `topk_tail` 软惩罚
+  与 `graph_topk` 硬掩码两种真正改变结构的机制。
+- 合成输入下熵从约 `0.991·ln62` 降到 `0.556·ln62`（仅温度），确实更尖锐，但仍然稠密。
 
 **依据**
 
@@ -128,11 +148,15 @@ softmax 熵:
 **不知道**
 
 - 温度 + top-k 还是温度 + 熵正则更适合 SEED；
-- 温度初始值 2.72 是否是合理选择（这是启发式，不是推导出来的）。
+- 温度初始值 2.72 是否是合理选择（这是启发式，不是推导出来的）；
+- 温度与稀疏惩罚同时存在时会互相抵消多少（ℓ2,1 实验显示 `logit_scale` 确实能抵消惩罚，
+  但温度 + 熵/ top-k 尾部是否也有同样问题，未测）。
 
 **状态**
 
-部分修复；R2 需要 top-k/熵正则对照。
+部分修复。`objectives.py` 已提供 `entropy` / `topk_tail` 两种真正能降熵的惩罚，
+`train_loso.py` 用 `--sparse-mode` 切换；合成数据上熵比从 0.9932 降到 0.0923（entropy）
+和 0.1841（topk_tail），硬 top-k 为 0.5557。真实 SEED 上的对照（R2）尚未跑。
 
 ---
 

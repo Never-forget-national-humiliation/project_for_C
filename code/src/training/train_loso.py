@@ -38,7 +38,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..",
 from src.data.seed_dataset import build_cache, SEEDTrials  # noqa: E402
 from src.models.badgformer import BADGFormer  # noqa: E402
 from src.losses.objectives import (  # noqa: E402
-    SupConLoss, PrototypeLoss, graph_sparsity_l21, graph_temporal_smoothness,
+    SupConLoss, PrototypeLoss, graph_sparsity_penalty, graph_temporal_smoothness,
 )
 
 
@@ -119,12 +119,22 @@ def main():
     p.add_argument("--lambda-supcon", type=float, default=0.0)
     p.add_argument("--lambda-proto", type=float, default=0.0)
     p.add_argument("--lambda-sparse", type=float, default=0.0)
+    p.add_argument("--sparse-mode",
+                   choices=["l21_logits", "l21_probs", "entropy", "topk_tail"],
+                   default="topk_tail",
+                   help="l21_logits=codex 原方案（不稀疏，仅对照）；topk_tail=推荐")
+    p.add_argument("--sparse-k", type=int, default=10,
+                   help="topk_tail 模式的 k")
     p.add_argument("--lambda-temporal", type=float, default=0.0)
     # 调试
     p.add_argument("--subjects", default=None, help="逗号分隔，如 1,2；默认全部 15")
     p.add_argument("--sessions", default="1", help="逗号分隔，默认 1（与 LibEER LOSO 对齐）；'1,2,3' 用全部")
     p.add_argument("--debug", action="store_true")
     args = p.parse_args()
+
+    if args.graph_topk > 0 and args.lambda_sparse > 0 and args.sparse_mode == "topk_tail":
+        print("[警告] 硬 top-k 与 topk_tail 同时开启：top-k 之外的质量恒为 0，"
+              "该惩罚没有梯度。如需在硬 top-k 内继续锐化，请用 --sparse-mode entropy。")
 
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
@@ -188,11 +198,13 @@ def main():
                     proto.update(aux["features"], y)
                     loss = loss + args.lambda_proto * proto(aux["features"], y)
                 if args.lambda_sparse > 0:
-                    # ℓ2,1 必须作用在 softmax 前的 logits 上；作用在概率行上会奖励均匀
-                    a_sparse = aux.get("a_logits", [])
-                    if a_sparse:
-                        loss = loss + args.lambda_sparse * sum(
-                            graph_sparsity_l21(a) for a in a_sparse) / len(a_sparse)
+                    # 注意：ℓ2,1 在 logits 或概率上都推向均匀，不是稀疏正则。
+                    # 默认改用 top-k 尾部质量（见 objectives.graph_sparsity_penalty）。
+                    pen = graph_sparsity_penalty(
+                        args.sparse_mode, aux.get("a_logits"), aux.get("a_learn"),
+                        k=args.sparse_k)
+                    if pen is not None:
+                        loss = loss + args.lambda_sparse * pen
                 if args.lambda_temporal > 0:
                     loss = loss + args.lambda_temporal * sum(
                         graph_temporal_smoothness(a) for a in aux["a_learn"]) / len(aux["a_learn"])
