@@ -217,6 +217,7 @@ bash code/experiments/run_conformer_seed.sh # EEG-Conformer（5 折）
 | `No space left on device` | 数据盘满 | 扩容，或 `rm -rf work/*/data_processed` 清缓存 |
 | 训练卡住不动 | 数据处理单线程 | 正常，EmT 首次预处理就是很慢；看日志确认在推进 |
 | 无卡模式下 `.cuda()` 报错 | 无卡模式没有 GPU | 正常，无卡模式只用于传数据/装环境 |
+| `git push` 报 `Error in the HTTP2 framing layer` / `GnuTLS recv error (-110)` / 443 超时 | 直连 GitHub 不通 | 先 `source /etc/network_turbo`（或 `export http_proxy=http://172.26.1.26:12798 https_proxy=$http_proxy`），再 `git -c http.version=HTTP/1.1 push origin main`；代理只对当前 shell 生效 |
 
 ---
 

@@ -13,6 +13,48 @@
 
 ---
 
+## 2026-12-9-10:43 · 修 R0–R3 队列的日志命名 bug；补 GitHub 推送代理说明
+
+- **提交**：本轮提交（见 `git log`，标题即 `2026-12-9-10:43`）
+- **触发**：启动 `queue_badgformer_R0_R3.sh` 后发现日志文件名是 `RR0_seed2024.log`、目录打印成 `BADGFormer-RR0` 的样子（`run_stage "R0"` 与外层 `R${name}` 重复加前缀）；同时上一轮提交推送时 GitHub 直连失败。
+
+### 改动
+
+| 文件 | 改动 |
+|---|---|
+| `code/experiments/queue_badgformer_R0_R3.sh` | 去掉重复的 `R` 前缀：日志改为 `$LOG_DIR/${name}_seed${SEED}.log`，输出改为 `开始 ${name}` / `完成 ${name}`（`name` 本身已是 `R0`…`R3`）；`VAL_SUBJECTS` 变量保留供后续使用 |
+| `docs/autodl_manual.md` §8 | 新增一行排错：`git push` 出现 `HTTP2 framing layer` / `GnuTLS recv error (-110)` / 443 超时时，先 `source /etc/network_turbo` 走代理，再 `git -c http.version=HTTP/1.1 push` |
+
+### 原因（依据）
+
+- 第一次启动的实际输出为 `[2026-12-09 10:31:20] 开始 RR0`，且 `logs/badgformer/` 下生成的是 `RR0_seed2024.log`（已随 `pkill` 与 `rm -rf results/SEED_LOSO/BADGFormer-R0_seed2024` 清理）。
+- 结果目录 `BADGFormer-${name}_seed${SEED}` 用的是 `${name}`，所以目录名是对的（`BADGFormer-R0_seed2024`），**只有日志与打印错**；不影响实验数值，但会让溯源找不到日志。
+- 推送失败的真实报错：`curl 16 Error in the HTTP2 framing layer` → 换 HTTP/1.1 后 `Failed to connect to github.com port 443 after 129738 ms`；`/etc/network_turbo` 提供的代理测通（`github=200 time=2.4s`），随后 `git push` 成功（`f4faa0a..3892651`，tag `archive-2026-12-9-1026` 同步）。
+
+### 证据
+
+```text
+$ tail -1 logs/badgformer/queue_R0_R3.log
+[2026-12-09 10:32:01] 开始 R0            # 修复后重启
+
+$ git ls-remote origin refs/heads/main
+38926510da5bdda3ec73d7110f4a99828158a847    # 与本地 HEAD 一致
+```
+
+### 未验证 / 风险
+
+- 队列在 10:32 重启后**正在跑 R0**，重启时 R0 已完成 13/15 折的那次运行被 `pkill` 终止，其半成品目录已删除，因此 R0 是**从头重跑**，没有混入两次运行的折。
+- 代理地址 `172.26.1.26:12798` 来自 `/etc/network_turbo`，AutoDL 可能变更；若失效需重新查看该文件，**不要硬编码**。
+- 该代理是学术加速，官方声明不保证稳定性；推送失败时先重试，不要立刻怀疑凭据。
+
+### 回滚
+
+```bash
+git revert <本轮提交哈希>
+```
+
+---
+
 ## 2026-12-9-10:26 · 补内层验证选 epoch、真实 SEED 稀疏对照、R0–R3 队列脚本
 
 - **提交**：本轮提交（见 `git log`，标题即 `2026-12-9-10:26`）

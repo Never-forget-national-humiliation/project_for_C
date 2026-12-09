@@ -50,19 +50,19 @@ run_stage() {
     local out="$ROOT/results/SEED_LOSO/BADGFormer-${name}_seed${SEED}"
 
     if [ -f "$out/metrics.json" ]; then
-        echo "[$(date '+%F %T')] 跳过 R${name}（已有 metrics.json）"
+        echo "[$(date '+%F %T')] 跳过 ${name}（已有 metrics.json）"
         return 0
     fi
-    echo "[$(date '+%F %T')] 开始 R${name}"
+    echo "[$(date '+%F %T')] 开始 ${name}"
     OUT="$out" EPOCHS="$EPOCHS" BATCH="$BATCH" SEED="$SEED" \
         bash code/experiments/run_badgformer_seed.sh "$@" \
-        > "$LOG_DIR/R${name}_seed${SEED}.log" 2>&1
+        > "$LOG_DIR/${name}_seed${SEED}.log" 2>&1
     local rc=$?
     if [ $rc -ne 0 ]; then
-        echo "[$(date '+%F %T')] R${name} 失败，rc=$rc，见 $LOG_DIR/R${name}_seed${SEED}.log"
+        echo "[$(date '+%F %T')] ${name} 失败，rc=$rc，见 $LOG_DIR/${name}_seed${SEED}.log"
         return $rc
     fi
-    echo "[$(date '+%F %T')] 完成 R${name} → $out"
+    echo "[$(date '+%F %T')] 完成 ${name} → $out"
 }
 
 COMMON=(--band-fusion mean --crop-ratio 1.0 --repeat 1)
