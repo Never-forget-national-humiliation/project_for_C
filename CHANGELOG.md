@@ -13,6 +13,67 @@
 
 ---
 
+## 2026-12-9-10:26 · 补内层验证选 epoch、真实 SEED 稀疏对照、R0–R3 队列脚本
+
+- **提交**：本轮提交（见 `git log`，标题即 `2026-12-9-10:26`）
+- **触发**：
+  1. `docs/protocol_v2.md` 要求"验证集只从当前折的源被试中固定划分"，但 `train_loso.py` 之前**没有验证集**，只按固定 epoch 训练，属于协议偏离；
+  2. 上一条记录只做了合成数据对照，真实 SEED 对照未跑（DE 缓存当时还在构建）；
+  3. R0–R3 单因素消融需要一个可重入的队列脚本。
+
+### 改动
+
+| 文件 | 改动 |
+|---|---|
+| `code/src/training/train_loso.py` | 新增 `--val-subjects`（默认 1）与 `--select-metric`（默认 macro_f1）；每折从**源被试**中确定性轮换留出 1 个做内层验证，按验证指标保存最优 epoch，训练结束后载入该权重再评测试集；`per_subject` 增加 `val_subjects`/`best_epoch`/`val_f1_at_best` |
+| `code/experiments/queue_badgformer_R0_R3.sh` | 新增 R0–R3 单因素队列（R0 无图+等权融合 → R1 加逐频段图 → R2 加硬 top-k → R3 加图时序约束），带 flock、已有 `metrics.json` 自动跳过 |
+| `scripts/compare_graph_sparsity.py` | `--cache` 默认值从目录改为 `…/SEED/cache/seed_de_1s.npz` |
+| `docs/evidence/graph_sparsity_seed_20261209_1026.json` | 真实 SEED 上的稀疏对照原始结果 |
+
+### 原因（依据）
+
+- `protocol_v2.md`：「验证集只从当前折的源被试中固定划分」「不能使用测试集选择 epoch」。原来固定 60 epoch 训练、没有验证集，虽然不会泄漏测试集，但**没有遵循协议要求的选模型流程**，R0–R3 若沿用会与协议不一致，需要返工。
+- 内层验证只从 `base.subject != test_subj` 的样本里划，测试被试在 `np.where` 阶段就被排除，代码路径可查（`train_loso.py` 折循环内 `train_all` / `val_idx` / `train_idx`）。
+- 真实 SEED 对照复现命令：
+  ```bash
+  OMP_NUM_THREADS=4 PYTHONPATH=code python scripts/compare_graph_sparsity.py \
+      --source seed --subjects 1,2,3,4 --sessions 1 --steps 240
+  ```
+  缓存：`/root/autodl-tmp/SEED/cache/seed_de_1s.npz`（675×185×62×5）。
+
+### 证据（真实 SEED，240 step，seed 2024，被试 1–3 训练 / 4 测试）
+
+```text
+none        λ=0    H_norm=0.9937  supp=30.93  top10=0.2068  maxp=0.0243  scale=2.66
+hard_topk10 λ=0    H_norm=0.5576  supp=10.00  top10=1.0000  maxp=0.1090  scale=2.59
+l21_logits  λ=0.1  H_norm=1.0000  supp=29.65  top10=0.1647  maxp=0.0169  scale=2.69
+l21_logits  λ=0.5  H_norm=1.0000  supp=29.62  top10=0.1638  maxp=0.0167  scale=2.68
+l21_probs   λ=0.1  H_norm=0.9989  supp=31.75  top10=0.1817  maxp=0.0195  scale=2.60
+entropy     λ=0.1  H_norm=0.1808  supp= 3.39  top10=0.9792  maxp=0.7696  scale=3.18
+topk_tail   λ=0.1  H_norm=0.7067  supp=12.59  top10=0.6961  maxp=0.2439  scale=2.93
+topk_tail   λ=0.5  H_norm=0.2872  supp= 4.97  top10=0.9774  maxp=0.6177  scale=3.10
+```
+
+- 与合成实验一致：`l21_logits` 的 H_norm 仍是 **1.0000**（完全均匀）、top-10 质量为 0.165 < 基线 0.207，方向与稀疏相反；λ=0.1 与 0.5 指标几乎相同（scale 2.69 vs 2.68），说明惩罚被 `logit_scale` 抵消。
+- **R2 采用硬 top-k**：只有它把支撑集精确固定为 k（实测 10.00），且不引入额外损失权重，符合单因素原则。
+
+### 未验证 / 风险（必须坦白）
+
+- **真实对照的准确率不可用**：只有 45 个测试 trial、240 步、1 个 seed，`none`=0.267、`hard_topk`=0.400、其余 0.267–0.333，差异约等于 3–6 个样本，是噪声。**只采用其中的稀疏度指标**，不据此宣称精度提升。
+- 内层验证的被试轮换规则（`src_subjects[(fold-1) % n]`）是**任意但有确定性的约定**，没有比较过其它划分方式；验证集只有 45 个 trial，选出的 `best_epoch` 方差可能很大。
+- `--val-subjects` 会减少每折训练被试数（13→12），因此**新的 BADG-Former 结果不能与任何"13 训练被试"的旧结果直接比较**；本仓库此前没有 BADG-Former 正式结果，暂无冲突。
+- R0 的图模块参数（5268 个）不参与前向，总数仍显示 0.394M，但**有效参数只有 0.389M**；论文表格里不能写"R0 与 R1 参数量完全相同"。
+- DE 缓存实测 `T=185`（`X=(675,185,62,5)`），而 `seed_dataset.py` 文档写的是 235。原因是 SEED 各 trial 采样点数不同（同一文件里就有 47001/46601/41201），`build_cache` 统一截断到最短的 `t_min`，**等于丢掉了长 trial 的尾部**。未修，列入 Stage 4 数据管线任务。
+- R0–R3 队列脚本本轮只做了 `bash -n` 语法检查和合成张量前向验证，**尚未真实启动**。
+
+### 回滚
+
+```bash
+git revert <本轮提交哈希>
+```
+
+---
+
 ## 2026-12-8-22:10 · 稀疏正则从 ℓ2,1 改为可验证的 top-k 尾部 / 熵，并加入对照实验
 
 - **提交**：本轮提交（见 `git log`，标题即 `2026-12-8-22:10`）
@@ -110,6 +171,7 @@ git revert a50ae753bf4a17f6c272691614a93f99761ea3cb
 
 ## 未落地（不计入已完成）
 
-- `Stage 3 R0–R3` 单因素消融：尚未开始。
-- 真实 SEED 上的 `l21 vs entropy vs topk_tail` 对照：等待 DE 缓存构建完成。
+- 真实 SEED 上的稀疏对照已完成（见 2026-12-9-10:26 条），合成数据对照见 2026-12-8-22:10 条。
+- `Stage 3 R0–R3` 单因素消融：脚本已就绪，**尚未启动**。
 - fix 3 的"是否塌缩成 hub 会伤性能"：**不知道**，需 R2 实验区分。
+- DE 缓存 `T=185` 的截断问题：未修，列入 Stage 4 数据管线任务。

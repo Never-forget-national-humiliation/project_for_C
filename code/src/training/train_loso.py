@@ -129,6 +129,10 @@ def main():
     # 调试
     p.add_argument("--subjects", default=None, help="逗号分隔，如 1,2；默认全部 15")
     p.add_argument("--sessions", default="1", help="逗号分隔，默认 1（与 LibEER LOSO 对齐）；'1,2,3' 用全部")
+    p.add_argument("--val-subjects", type=int, default=1,
+                   help="每折从**源被试**中留几个做内部验证，用于选 epoch；0=不留（固定 epoch）")
+    p.add_argument("--select-metric", choices=["macro_f1", "acc"], default="macro_f1",
+                   help="内部验证选模型用的指标")
     p.add_argument("--debug", action="store_true")
     args = p.parse_args()
 
@@ -162,14 +166,35 @@ def main():
     t0 = time.time()
 
     for fold, test_subj in enumerate(subjects, 1):
-        train_idx = np.where(base.subject != test_subj)[0]
+        train_all = np.where(base.subject != test_subj)[0]
         test_idx = np.where(base.subject == test_subj)[0]
+
+        # ---- 内层验证：只从源被试里划，目标被试绝不参与（protocol_v2）----
+        val_idx = np.array([], dtype=int)
+        val_subj = None
+        src_subjects = sorted(np.unique(base.subject[train_all]).tolist())
+        if args.val_subjects > 0 and len(src_subjects) > 1:
+            k_val = min(args.val_subjects, len(src_subjects) - 1)
+            # 确定性轮换：第 fold 折留出 src_subjects[(fold-1) % n] 起的 k_val 个
+            start = (fold - 1) % len(src_subjects)
+            val_subj = [src_subjects[(start + i) % len(src_subjects)] for i in range(k_val)]
+            val_idx = np.where(np.isin(base.subject, val_subj))[0]
+            train_idx = np.setdiff1d(train_all, val_idx)
+        else:
+            train_idx = train_all
+
         train_loader = DataLoader(
             TrialDataset(base, train_idx, crop_ratio=args.crop_ratio, train=True,
                          repeat=args.repeat),
             batch_size=args.batch_size, shuffle=True, num_workers=2, drop_last=False)
         test_loader = DataLoader(TrialDataset(base, test_idx), batch_size=args.batch_size,
                                  shuffle=False, num_workers=2)
+        val_loader = None
+        if len(val_idx) > 0:
+            val_loader = DataLoader(TrialDataset(base, val_idx), batch_size=args.batch_size,
+                                    shuffle=False, num_workers=2)
+            print(f"[折 {fold}] 测试 {test_subj} | 内部验证(源) {val_subj} "
+                  f"| 训练 {len(train_idx)} / 验证 {len(val_idx)} trials")
 
         model = BADGFormer(
             n_channels=base.X.shape[2], n_bands=base.X.shape[3],
@@ -183,6 +208,8 @@ def main():
         ce = nn.CrossEntropyLoss(label_smoothing=args.label_smoothing)
         supcon = SupConLoss().to(device)
         proto = PrototypeLoss(args.num_classes, args.d_model).to(device)
+
+        best = {"score": -1.0, "ep": 0, "state": None, "val_f1": None}
 
         for ep in range(1, args.epochs + 1):
             model.train()
@@ -215,6 +242,22 @@ def main():
                 total += loss.item(); nb += 1
             if args.debug or ep % 5 == 0 or ep == args.epochs:
                 print(f"  [折 {fold}] subj {test_subj} ep {ep}/{args.epochs} loss {total/max(nb,1):.4f}")
+            # 内部验证选 epoch：只用源被试，测试被试不进这一步
+            if val_loader is not None:
+                v_acc, v_f1, *_ = evaluate(model, val_loader, device, args.num_classes)
+                score = v_f1 if args.select_metric == "macro_f1" else v_acc
+                if score > best["score"]:
+                    best.update(score=float(score), ep=ep, val_f1=float(v_f1),
+                                state={k: v.detach().cpu().clone()
+                                       for k, v in model.state_dict().items()})
+                if args.debug or ep % 5 == 0 or ep == args.epochs:
+                    print(f"      [验证] acc {v_acc:.4f} f1 {v_f1:.4f} "
+                          f"| best ep {best['ep']} f1 {best['val_f1']:.4f}")
+
+        if best["state"] is not None:
+            model.load_state_dict(best["state"])
+            print(f"[折 {fold}] 载入内部验证最优 epoch {best['ep']} "
+                  f"({args.select_metric}={best['score']:.4f})")
 
         acc, mf1, cm, preds, labels, feats, gates = evaluate(
             model, test_loader, device, args.num_classes)
@@ -228,6 +271,9 @@ def main():
         per_subject[str(test_subj)] = {
             "acc": round(float(acc), 4), "macro_f1": round(float(mf1), 4),
             "train_acc": round(float(tr_acc), 4),
+            "val_subjects": val_subj,
+            "best_epoch": best["ep"] or None,
+            "val_f1_at_best": None if best["val_f1"] is None else round(best["val_f1"], 4),
         }
         print(f"[折 {fold}] 被试 {test_subj}: test acc {acc:.4f} | f1 {mf1:.4f} | train acc {tr_acc:.4f}")
 

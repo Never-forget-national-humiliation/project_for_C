@@ -155,7 +155,8 @@ def run_variant(name, lam, xtr, ytr, xev, yev, args, device):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--source", choices=["synthetic", "seed"], default="synthetic")
-    p.add_argument("--cache", default=os.environ.get("DATA_ROOT", "/root/autodl-tmp"))
+    p.add_argument("--cache", default=os.path.join(
+        os.environ.get("DATA_ROOT", "/root/autodl-tmp"), "SEED", "cache", "seed_de_1s.npz"))
     p.add_argument("--subjects", default="1,2,3", help="seed 模式：前 n-1 个训练，最后一个评估")
     p.add_argument("--sessions", default="1")
     p.add_argument("--steps", type=int, default=240)
