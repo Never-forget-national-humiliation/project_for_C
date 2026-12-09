@@ -1,0 +1,128 @@
+{
+  "cache_path": "/root/autodl-tmp/SEED/cache/seed_de_1s.npz",
+  "cache_mtime": 1796739180.596137,
+  "cache_size_mb": 130.2,
+  "cache_md5": "72e7d314e64d2319144e34d1f5adfc2e",
+  "fields": [
+    "X",
+    "y",
+    "subject",
+    "files"
+  ],
+  "n_trials": 675,
+  "n_subjects": 15,
+  "n_unique_files": 45,
+  "session_counts": {
+    "1": 225,
+    "2": 225,
+    "3": 225
+  },
+  "subjects_per_session": {
+    "1": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15
+    ],
+    "2": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15
+    ],
+    "3": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15
+    ]
+  },
+  "trials_per_subject": {
+    "1": 45,
+    "2": 45,
+    "3": 45,
+    "4": 45,
+    "5": 45,
+    "6": 45,
+    "7": 45,
+    "8": 45,
+    "9": 45,
+    "10": 45,
+    "11": 45,
+    "12": 45,
+    "13": 45,
+    "14": 45,
+    "15": 45
+  },
+  "label_counts": {
+    "0": 225,
+    "1": 225,
+    "2": 225
+  },
+  "feature_shape": [
+    675,
+    185,
+    62,
+    5
+  ],
+  "feature_dtype": "float32",
+  "has_nan": false,
+  "has_inf": false,
+  "cached_windows_per_trial": 185,
+  "original_windows": {
+    "min": 185,
+    "median": 235,
+    "max": 265,
+    "mean": 226.27
+  },
+  "original_window_histogram": {
+    "185": 45,
+    "195": 45,
+    "206": 90,
+    "216": 45,
+    "233": 90,
+    "235": 135,
+    "237": 90,
+    "238": 90,
+    "265": 45
+  },
+  "truncation": {
+    "cached_T": 185,
+    "window_kept_ratio": 0.8176,
+    "trials_unaffected_ratio": 0.0667,
+    "note": "逐 trial 精确统计（每个 .mat 内 15 个 trial 的窗口数分别计入）"
+  }
+}

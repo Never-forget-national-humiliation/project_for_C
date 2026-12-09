@@ -1,0 +1,6 @@
+[写出] /root/code/project_for_C/docs/evidence/dataset_manifest.json
+  trials=675 subjects=15 files=45
+  session_counts={'1': 225, '2': 225, '3': 225}
+  labels={'0': 225, '1': 225, '2': 225}  shape=[675, 185, 62, 5] nan=False inf=False
+  缓存 T=185；原始窗口 min/median/max=185/235/265
+  窗口保留比例≈0.8176
