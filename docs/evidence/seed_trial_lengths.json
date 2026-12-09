@@ -1,0 +1,28 @@
+{
+  "n_trials": 675,
+  "samples": {
+    "min": 37001,
+    "median": 47001,
+    "max": 53001
+  },
+  "windows": {
+    "min": 185,
+    "median": 235,
+    "max": 265
+  },
+  "truncate_to": 185,
+  "windows_kept_ratio": 0.8176,
+  "trials_unaffected_ratio": 0.0667,
+  "window_count_histogram": {
+    "185": 45,
+    "195": 45,
+    "206": 90,
+    "216": 45,
+    "233": 90,
+    "235": 135,
+    "237": 90,
+    "238": 90,
+    "265": 45
+  },
+  "note": "whosmat 只读头，不加载 .mat 数据；窗口数按 (n-200)//200+1 计算"
+}

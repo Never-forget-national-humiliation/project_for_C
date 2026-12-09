@@ -8,7 +8,10 @@
 > - 不知道的明确写“不知道”，不把推测写成结论；
 > - 方案作者是谁（包括 ChatGPT 6.2 sol）不作为正确性证据，只作为待检验假设。
 
-日期：2026-12-08
+日期：2026-12-08（最后更新 2026-12-09）
+
+> 说明：本文档只记录"与 Codex 方案不同"的点。
+> **尚未解决、需要外部方案给处置意见的问题，集中在 `problems.md`。**
 
 ---
 
@@ -442,7 +445,10 @@ topk_tail   λ=0.1  H_norm=0.1841  supp= 3.41  top10=0.9888  scale=3.30
 
 1. `val=test`、13 vs 14 训练被试、1 个源验证被试各自对 15.5 点差距贡献多少？
 2. 2 个源验证被试是否显著优于 1 个？
-3. ℓ2,1 on logits、熵最小化、top-k 三者哪个最适合 SEED LOSO？
+3. ~~ℓ2,1 on logits、熵最小化、top-k 三者哪个最适合 SEED LOSO？~~
+   已部分回答（2026-12-08/09 两次对照）：ℓ2,1 在 logits 与概率上都推向均匀（行熵→1.0000），
+   `entropy`/`topk_tail` 能降熵但会塌缩到 2–5 条边，硬 top-k 能把支撑集精确固定为 k。
+   仍未回答：真实 LOSO 上哪个更好 → 见 `problems.md` P2/P3。
 4. 先验图 `clamp(min=0)` 与 signed normalization 哪个更好？
 5. Codex 的“SEED 全量确认”是否指全 3 session？
 6. trial-level 主表是否接受 post-hoc logits 平均？
