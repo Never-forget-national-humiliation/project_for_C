@@ -58,6 +58,13 @@ run_stage() {
         bash code/experiments/run_badgformer_seed.sh "$@" \
         > "$LOG_DIR/${name}_seed${SEED}.log" 2>&1
     local rc=$?
+    # 注意：脚本尾部若因行尾/环境问题返回非 0，但 metrics.json 已写出，
+    # 说明训练本身完成，只告警不中断队列（CRLF 事故见 CHANGELOG 2026-12-9-10:52）。
+    if [ -f "$out/metrics.json" ]; then
+        [ $rc -ne 0 ] && echo "[$(date '+%F %T')] 警告：${name} 退出码 $rc，但 metrics.json 已生成，继续"
+        echo "[$(date '+%F %T')] 完成 ${name} → $out"
+        return 0
+    fi
     if [ $rc -ne 0 ]; then
         echo "[$(date '+%F %T')] ${name} 失败，rc=$rc，见 $LOG_DIR/${name}_seed${SEED}.log"
         return $rc

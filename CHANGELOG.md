@@ -13,6 +13,56 @@
 
 ---
 
+## 2026-12-9-10:44 · 修 shell 脚本 CRLF 行尾（R0 训练成功却被判失败的根因）
+
+- **提交**：本轮提交（见 `git log`，标题即 `2026-12-9-10:44`）
+- **触发**：R0 训练已完成 15 折并写出 `metrics.json`，但队列记录 `R0 失败，rc=127`，队列因此中断，R1–R3 没跑。
+
+### 改动
+
+| 文件 | 改动 |
+|---|---|
+| `code/experiments/*.sh`、`scripts/*.sh`（共 27 个 shell 脚本） | 行尾由 CRLF 改为 LF（`sed -i 's/\r$//'`） |
+| `.gitattributes` | 新增：`*.sh/*.py/*.md/*.json/*.yml` 强制 `eol=lf`，防止再被 Windows 端提交回 CRLF |
+| `code/experiments/queue_badgformer_R0_R3.sh` | 增加保护：若退出码非 0 但 `metrics.json` 已生成，只告警并继续，判定为完成 |
+
+### 原因（依据）
+
+- 真实报错（`logs/badgformer/R0_seed2024.log` 最后一行）：
+  ```text
+  code/experiments/run_badgformer_seed.sh: line 53: $'\r': command not found
+  ```
+  脚本尾部多余的 `\r` 被 bash 当成命令名，返回 127；Python 训练本身已正常结束
+  （日志中有 `===== 完成 =====`、`用时 9.98 分钟`、`产物: ...`）。
+- 仓库最初在 Windows 上编写，`file` 检测出 27 个 `.sh` 为 CRLF。Python 能容忍 CRLF，
+  bash 不能，所以此前只在"脚本最后一行"才暴露。
+
+### 证据（R0 已完成，结果有效）
+
+```text
+mean acc 0.4844 ± 0.1344
+mean f1  0.3874 ± 0.1830
+用时 9.98 分钟，15 折，seed 2024，内部验证最优 epoch 分布 6–57
+产物 results/SEED_LOSO/BADGFormer-R0_seed2024/{metrics.json,predictions.npy,...}
+```
+
+重启队列后：`跳过 R0（已有 metrics.json）` → `开始 R1`。
+
+### 未验证 / 风险
+
+- **只转换了 `.sh`，Python 与 Markdown 仍是 CRLF**：它们能正常运行，转换会产生上千行无意义的 diff，故本轮不动；`.gitattributes` 会在下次提交时逐步规范化。
+- R0 的 `best_epoch` 跨度 6–57（见 `metrics.json` 的 `per_subject`），说明验证集只有 45 个 trial 时选出的 epoch 很不稳定，这是内层验证方案的固有噪声，**未验证**是否该改用固定 epoch 或多次内部划分。
+- R0 是"无图"配置，图模块参数（5268 个）不参与前向，有效参数 0.389M，论文中不能写成与 R1 参数量相同。
+- 本轮只跑了 seed 2024，尚不能做任何显著性判断。
+
+### 回滚
+
+```bash
+git revert <本轮提交哈希>   # 注意：会把这 27 个脚本改回 CRLF，队列会再次 rc=127
+```
+
+---
+
 ## 2026-12-9-10:43 · 修 R0–R3 队列的日志命名 bug；补 GitHub 推送代理说明
 
 - **提交**：本轮提交（见 `git log`，标题即 `2026-12-9-10:43`）
