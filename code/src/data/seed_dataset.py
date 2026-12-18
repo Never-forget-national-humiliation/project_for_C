@@ -190,16 +190,17 @@ class SEEDTrials:
             mask &= np.isin(subj, subjects)
         if sessions is not None:
             mask &= np.isin(sess, sessions)
+        selected_lengths = lengths[mask]
+        if np.any(selected_lengths <= 0) or np.any(selected_lengths > X.shape[1]):
+            raise ValueError("lengths 必须全部位于 [1, cached_T] 范围内")
         self.X = np.asarray(X[mask], dtype=np.float32)
         self.y = np.asarray(y[mask], dtype=np.int64)
         self.subject = np.asarray(subj[mask], dtype=np.int64)
         self.session = np.asarray(sess[mask], dtype=np.int64)
-        self.lengths = np.clip(lengths[mask], 0, self.X.shape[1])
+        self.lengths = selected_lengths
         self.window_mask = (
             np.arange(self.X.shape[1])[None, :] < self.lengths[:, None]
         )
-        if np.any(self.lengths <= 0):
-            raise ValueError("发现有效窗口数为 0 的 trial，无法训练。")
 
     def __len__(self):
         return len(self.y)

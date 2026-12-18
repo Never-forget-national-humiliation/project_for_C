@@ -160,7 +160,10 @@ def graph_sparsity_penalty(
         fn = lambda a: graph_topk_tail_mass(a, k=k)  # noqa: E731
     else:
         raise ValueError(f"未知 sparse mode: {mode}")
-    items = _valid_graph_rows(items, masks)
+    if masks is None:
+        items = [a for a in items if a.numel() > 0]
+    else:
+        items = _valid_graph_rows(items, masks)
     if not items:
         if a_learn:
             return a_learn[0].sum() * 0.0
