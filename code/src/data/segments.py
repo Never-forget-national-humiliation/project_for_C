@@ -5,15 +5,22 @@ from __future__ import annotations
 import numpy as np
 
 
-def trial_fc(x: np.ndarray, topk: int = 10) -> np.ndarray:
+def trial_fc(x: np.ndarray, topk: int = 10, time_mask: np.ndarray | None = None) -> np.ndarray:
     """x: (T, C, F) -> (F, C, C)，试次内跨窗口皮尔逊相关，top-k 稀疏化 + 行归一化。"""
     t, c, f = x.shape
+    if time_mask is None:
+        time_mask = np.ones(t, dtype=bool)
+    if time_mask.shape != (t,):
+        raise ValueError(f"time_mask shape {time_mask.shape} != {(t,)}")
+    valid = int(time_mask.sum())
+    if valid == 0:
+        raise ValueError("trial_fc 需要至少一个有效时间窗")
     out = np.zeros((f, c, c), dtype=np.float32)
     for bi in range(f):
-        xb = x[:, :, bi]
+        xb = x[time_mask, :, bi]
         xc = xb - xb.mean(axis=0, keepdims=True)
         std = xc.std(axis=0) + 1e-6
-        corr = (xc.T @ xc) / max(t - 1, 1) / np.outer(std, std)
+        corr = (xc.T @ xc) / max(valid - 1, 1) / np.outer(std, std)
         corr = np.maximum(corr, 0.0)
         if topk and topk < c:
             idx = np.argpartition(-corr, topk, axis=1)[:, :topk]
@@ -26,8 +33,14 @@ def trial_fc(x: np.ndarray, topk: int = 10) -> np.ndarray:
     return out
 
 
-def build_segments(X: np.ndarray, y: np.ndarray, indices, seg_len: int,
-                   topk: int = 10):
+def build_segments(
+    X: np.ndarray,
+    y: np.ndarray,
+    indices,
+    seg_len: int,
+    topk: int = 10,
+    lengths: np.ndarray | None = None,
+):
     """把指定 trial 切成不重叠片段。
 
     返回：
@@ -37,9 +50,12 @@ def build_segments(X: np.ndarray, y: np.ndarray, indices, seg_len: int,
         fcs    : (N_seg, F, C, C)
     """
     segs, labels, tids, fcs = [], [], [], []
+    if lengths is None:
+        lengths = np.full(len(y), X.shape[1], dtype=np.int64)
     for i in indices:
         x = X[i]
-        t = x.shape[0]
+        t = min(int(lengths[i]), x.shape[0])
+        x = x[:t]
         n = t // seg_len
         if n == 0:
             continue
@@ -49,6 +65,8 @@ def build_segments(X: np.ndarray, y: np.ndarray, indices, seg_len: int,
             labels.append(y[i])
             tids.append(i)
             fcs.append(fc)
+    if not segs:
+        raise ValueError("没有足够有效窗口构成 segment，请减小 seg_len 或检查 lengths")
     return (np.stack(segs).astype(np.float32),
             np.asarray(labels, dtype=np.int64),
             np.asarray(tids, dtype=np.int64),

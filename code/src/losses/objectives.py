@@ -107,11 +107,36 @@ def graph_topk_tail_mass(a_prob: torch.Tensor, k: int = 10) -> torch.Tensor:
     return (1.0 - vals.sum(dim=-1)).mean()
 
 
+def _valid_graph_rows(
+    items: list[torch.Tensor],
+    masks: list[torch.Tensor] | None,
+) -> list[torch.Tensor]:
+    if masks is None:
+        return items
+    if len(items) != len(masks):
+        raise ValueError(f"graph items count {len(items)} != mask count {len(masks)}")
+    valid_items = []
+    for item, mask in zip(items, masks):
+        if item.numel() == 0:
+            continue
+        if mask.shape[:2] != item.shape[:2]:
+            raise ValueError(
+                f"graph mask shape {tuple(mask.shape)} does not match "
+                f"graph shape {tuple(item.shape)}"
+            )
+        valid = mask.bool().reshape(-1)
+        flat = item.reshape(-1, item.shape[-2], item.shape[-1])
+        if bool(valid.any()):
+            valid_items.append(flat[valid])
+    return valid_items
+
+
 def graph_sparsity_penalty(
     mode: str,
     a_logits: list[torch.Tensor] | None,
     a_learn: list[torch.Tensor] | None,
     k: int = 10,
+    masks: list[torch.Tensor] | None = None,
 ) -> torch.Tensor | None:
     """统一的稀疏惩罚入口，跨频段取平均。
 
@@ -135,16 +160,32 @@ def graph_sparsity_penalty(
         fn = lambda a: graph_topk_tail_mass(a, k=k)  # noqa: E731
     else:
         raise ValueError(f"未知 sparse mode: {mode}")
-    items = [a for a in items if a.numel() > 0]
+    items = _valid_graph_rows(items, masks)
     if not items:
+        if a_learn:
+            return a_learn[0].sum() * 0.0
+        if a_logits:
+            return a_logits[0].sum() * 0.0
         return None
     return sum(fn(a) for a in items) / len(items)
 
 
-def graph_temporal_smoothness(a_learn: torch.Tensor) -> torch.Tensor:
+def graph_temporal_smoothness(
+    a_learn: torch.Tensor,
+    graph_mask: torch.Tensor | None = None,
+) -> torch.Tensor:
     """拓扑变化速率：相邻时间窗图的 Frobenius 距离平方"""
     if a_learn.size(1) < 2:
         return a_learn.sum() * 0.0
     diff = a_learn[:, 1:] - a_learn[:, :-1]
-    return diff.pow(2).mean()
+    if graph_mask is None:
+        return diff.pow(2).mean()
+    valid_pair = graph_mask[:, 1:].bool() & graph_mask[:, :-1].bool()
+    if not bool(valid_pair.any()):
+        return diff.sum() * 0.0
+    weights = valid_pair[:, :, None, None].to(diff.dtype)
+    elements_per_pair = diff.shape[-2] * diff.shape[-1]
+    return (diff.pow(2) * weights).sum() / (
+        weights.sum().clamp_min(1.0) * elements_per_pair
+    )
 

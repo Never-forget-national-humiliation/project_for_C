@@ -4,10 +4,11 @@ SEED 数据集读取与 DE 特征提取。
 
 输入：$DATA_ROOT/SEED/Preprocessed_EEG/*.mat
 输出：缓存 npz，包含
-    X: (N_trials, T, C, F) float32   # 每 trial 的逐窗 DE 特征
-    y: (N_trials,) int64             # 0/1/2
-    subject: (N_trials,) int64       # 1..15
-    file: (N_trials,) str            # 来源文件名
+    X: (N_trials, T_max, C, F) float32   # 右侧零填充的逐窗 DE 特征
+    lengths: (N_trials,) int64           # 每个 trial 的有效窗口数
+    y: (N_trials,) int64                 # 0/1/2
+    subject: (N_trials,) int64           # 1..15
+    files: (N_trials,) str               # 来源文件名
 
 设计要点：
 - 1 秒窗、1 秒步长（T=235）
@@ -19,6 +20,7 @@ from __future__ import annotations
 
 import os
 import glob
+import warnings
 import numpy as np
 import scipy.io as sio
 from scipy.signal import butter, sosfiltfilt
@@ -36,6 +38,8 @@ def _de_per_band(trial: np.ndarray) -> np.ndarray:
     """trial: (C, T_samples) -> (C, F, n_win)"""
     C, n = trial.shape
     n_win = (n - WIN) // STRIDE + 1
+    if n_win < 1:
+        raise ValueError(f"trial 采样点数 {n} 少于一个 {WIN} 点窗口")
     out = np.empty((C, len(BANDS), n_win), dtype=np.float32)
     for bi, sos in enumerate(_SOS):
         # 带通
@@ -60,8 +64,15 @@ def _zscore_per_trial(x: np.ndarray) -> np.ndarray:
 def build_cache(eeg_dir: str, cache_path: str, force: bool = False) -> str:
     """从 .mat 构建缓存；已存在则直接返回。"""
     if os.path.exists(cache_path) and not force:
-        print(f"[缓存] 已存在，跳过: {cache_path}")
-        return cache_path
+        try:
+            with np.load(cache_path, allow_pickle=True) as existing:
+                complete = "lengths" in existing.files and "files" in existing.files
+        except Exception:
+            complete = False
+        if complete:
+            print(f"[缓存] 已存在，跳过: {cache_path}")
+            return cache_path
+        print(f"[缓存] 旧格式缺少 lengths，自动重建: {cache_path}")
 
     label_mat = sio.loadmat(os.path.join(eeg_dir, "label.mat"))
     labels = label_mat["label"].ravel().astype(int)
@@ -72,6 +83,8 @@ def build_cache(eeg_dir: str, cache_path: str, force: bool = False) -> str:
         f for f in glob.glob(os.path.join(eeg_dir, "*.mat"))
         if os.path.basename(f) not in ("label.mat", "namefile_list.mat", "short_name.mat")
     )
+    if not files:
+        raise FileNotFoundError(f"未在 {eeg_dir} 找到 SEED .mat 数据文件")
     print(f"[缓存] 找到 {len(files)} 个数据文件")
 
     X, Y, S, FN = [], [], [], []
@@ -98,19 +111,32 @@ def build_cache(eeg_dir: str, cache_path: str, force: bool = False) -> str:
         if fi % 5 == 0 or fi == len(files):
             print(f"  处理进度 {fi}/{len(files)}")
 
-    # SEED 各 trial 的采样点数略有差异（47000/47001），窗口数可能不同，
-    # 统一截断到最短的长度，保证可以 stack
-    t_min = min(x.shape[0] for x in X)
-    X = [x[:t_min] for x in X]
-    print(f"[缓存] 统一窗口数 T={t_min}")
-    X = np.stack(X)
+    # SEED 各 trial 的采样点数略有差异，窗口数可能不同。
+    # 保留每个 trial 的全部窗口，右侧零填充，并保存 lengths 供 mask 使用。
+    lengths = np.asarray([x.shape[0] for x in X], dtype=np.int64)
+    t_max = int(lengths.max())
+    c, f = X[0].shape[1:]
+    padded = np.zeros((len(X), t_max, c, f), dtype=np.float32)
+    for i, x in enumerate(X):
+        padded[i, :x.shape[0]] = x
+    X = padded
+    print(f"[缓存] 保留全部窗口，T_max={t_max}，T_min={int(lengths.min())}")
     y = np.asarray(Y, dtype=np.int64)
     subject = np.asarray(S, dtype=np.int64)
     file_arr = np.asarray(FN)
 
-    os.makedirs(os.path.dirname(cache_path), exist_ok=True)
+    cache_dir = os.path.dirname(cache_path)
+    if cache_dir:
+        os.makedirs(cache_dir, exist_ok=True)
     # 注意：savez 的 file 是保留参数名，必须用 files=
-    np.savez_compressed(cache_path, X=X, y=y, subject=subject, files=file_arr)
+    session = np.asarray(
+        [_FILE_TO_SESSION.get(os.path.basename(str(f)), 0) for f in file_arr],
+        dtype=np.int64,
+    )
+    np.savez_compressed(
+        cache_path, X=X, lengths=lengths, y=y, subject=subject,
+        files=file_arr, session=session, cache_version=np.asarray([2], dtype=np.int64),
+    )
     print(f"[缓存] 已保存: {cache_path}  X={X.shape}")
     return cache_path
 
@@ -134,12 +160,25 @@ _FILE_TO_SESSION = {f: si + 1 for si, files in enumerate(SESSION_FILES) for f in
 
 
 class SEEDTrials:
-    """按 trial 返回 (T, C, F) 特征与标签。"""
+    """按 trial 返回右侧填充的特征、标签和有效时间 mask。"""
 
     def __init__(self, cache_path: str, subjects=None, sessions=None):
         d = np.load(cache_path, allow_pickle=True)
         X, y, subj = d["X"], d["y"], d["subject"]
+        if X.ndim != 4:
+            raise ValueError(f"缓存 X 应为四维 (N,T,C,F)，实际为 {X.shape}")
         files = d["files"]
+        if "lengths" in d.files:
+            lengths = np.asarray(d["lengths"], dtype=np.int64)
+        else:
+            warnings.warn(
+                "缓存缺少 lengths 字段，将把所有窗口视为有效。请用 force=True 重建缓存以避免旧版截断。",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            lengths = np.full(len(y), X.shape[1], dtype=np.int64)
+        if lengths.shape != (len(y),):
+            raise ValueError(f"lengths shape {lengths.shape} 与 y 长度 {len(y)} 不一致")
         # 若缓存里已有 session 字段则直接用（外部导出的特征），否则由文件名反推
         if "session" in d.files:
             sess = np.asarray(d["session"])
@@ -151,11 +190,30 @@ class SEEDTrials:
             mask &= np.isin(subj, subjects)
         if sessions is not None:
             mask &= np.isin(sess, sessions)
-        self.X, self.y, self.subject, self.session = X[mask], y[mask], subj[mask], sess[mask]
+        self.X = np.asarray(X[mask], dtype=np.float32)
+        self.y = np.asarray(y[mask], dtype=np.int64)
+        self.subject = np.asarray(subj[mask], dtype=np.int64)
+        self.session = np.asarray(sess[mask], dtype=np.int64)
+        self.lengths = np.clip(lengths[mask], 0, self.X.shape[1])
+        self.window_mask = (
+            np.arange(self.X.shape[1])[None, :] < self.lengths[:, None]
+        )
+        if np.any(self.lengths <= 0):
+            raise ValueError("发现有效窗口数为 0 的 trial，无法训练。")
 
     def __len__(self):
         return len(self.y)
 
     def __getitem__(self, i):
         return self.X[i], int(self.y[i])
+
+    def mask_at(self, i: int) -> np.ndarray:
+        """返回第 i 个 trial 的有效时间窗 mask。"""
+        return self.window_mask[i]
+
+    def masked_time_mean(self) -> np.ndarray:
+        """返回按有效窗口平均的 trial 级特征，形状为 (N, C, F)。"""
+        weights = self.window_mask.astype(np.float32)[:, :, None, None]
+        total = np.maximum(self.lengths, 1).astype(np.float32)[:, None, None]
+        return (self.X * weights).sum(axis=1) / total
 

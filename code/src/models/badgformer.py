@@ -33,11 +33,14 @@ class BADGFormer(nn.Module):
         super().__init__()
         self.n_bands = n_bands
         self.use_graph = use_graph
-        self.graphs = TriFactorGraph(
-            n_channels=n_channels, n_bands=n_bands, d_node=d_node,
-            topk=topk, fc_topk=fc_topk, graph_topk=graph_topk,
-            graph_stride=graph_stride, prior_path=prior_path,
-        )
+        self.graph_stride = graph_stride
+        self.graphs = None
+        if use_graph:
+            self.graphs = TriFactorGraph(
+                n_channels=n_channels, n_bands=n_bands, d_node=d_node,
+                topk=topk, fc_topk=fc_topk, graph_topk=graph_topk,
+                graph_stride=graph_stride, prior_path=prior_path,
+            )
         self.gcn_layers = gcn_layers
         self.gcn_hidden = gcn_hidden
         self.gcns = nn.ModuleList()
@@ -77,40 +80,71 @@ class BADGFormer(nn.Module):
             nn.Dropout(dropout), nn.Linear(d_model, num_classes)
         )
 
-    def forward(self, x: torch.Tensor, fc: torch.Tensor | None = None,
-                return_aux: bool = False):
+    @staticmethod
+    def _masked_mean(x: torch.Tensor, mask: torch.Tensor, dim: int) -> torch.Tensor:
+        weights = mask.to(dtype=x.dtype)
+        while weights.ndim < x.ndim:
+            weights = weights.unsqueeze(-1)
+        total = weights.sum(dim=dim).clamp_min(1.0)
+        return (x * weights).sum(dim=dim) / total
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        fc: torch.Tensor | None = None,
+        time_mask: torch.Tensor | None = None,
+        return_aux: bool = False,
+    ):
         """
         x : (B, T, C, F)
         fc: (B, F, C, C) 可选，试次级功能连接（窗口级训练时用）
         """
         b, t, c, f = x.shape
-        zs, a_learns, a_logits_list, flats = [], [], [], []
+        if time_mask is None:
+            time_mask = torch.ones(b, t, dtype=torch.bool, device=x.device)
+        if time_mask.shape != (b, t):
+            raise ValueError(f"time_mask shape {tuple(time_mask.shape)} != {(b, t)}")
+        if not bool(time_mask.any(dim=1).all()):
+            raise ValueError("每个样本至少需要一个有效时间窗。")
+
+        zs, a_learns, a_logits_list, graph_masks, flats = [], [], [], [], []
         for bi in range(f):
             fc_b = fc[:, bi] if fc is not None else None
             if self.use_graph:
-                a_full, a_learn, a_logits = self.graphs(x[..., bi], bi, fc=fc_b)
+                a_full, a_learn, a_logits, graph_mask = self.graphs(
+                    x[..., bi], bi, fc=fc_b, time_mask=time_mask
+                )
             else:
                 a_full = torch.eye(c, device=x.device, dtype=x.dtype).view(1, 1, c, c)
                 a_full = a_full.expand(b, t, c, c)
-                a_learn = x.new_zeros((b, 1, c, c))
-                a_logits = x.new_zeros((b, 1, c, c))
+                a_full = a_full * time_mask[:, :, None, None].to(a_full.dtype)
+                tg = (t + self.graph_stride - 1) // self.graph_stride
+                # Keep the same graph-time validity convention as the graph path.
+                # The no-graph branch still returns a mask so downstream diagnostics
+                # and loss code can handle both configurations uniformly.
+                graph_mask = time_mask[:, ::self.graph_stride]
+                a_learn = x.new_zeros((b, tg, c, c))
+                a_logits = x.new_zeros((b, tg, c, c))
             h = x[..., bi].unsqueeze(-1)          # (B,T,C,1)
             for layer in self.gcns[bi]:
                 h = layer(h, a_full)              # (B,T,C,d)
+                h = h * time_mask[:, :, None, None].to(h.dtype)
             # 展平通道分支：先在时间维平均，再展平所有通道
-            flats.append(h.mean(dim=1).reshape(b, -1))   # (B, C*d)
+            flats.append(self._masked_mean(h, time_mask, dim=1).reshape(b, -1))
             # 时间分支保留通道维，不再对 62 个电极取均值
             h_flat = h.reshape(b, t, c * self.gcn_hidden)
-            z = self.temporal(self.node_proj(h_flat)).mean(dim=1)  # (B,d_model)
+            z_seq = self.temporal(self.node_proj(h_flat), time_mask=time_mask)
+            z = self._masked_mean(z_seq, time_mask, dim=1)
             zs.append(z)
             a_learns.append(a_learn)
             a_logits_list.append(a_logits)
+            graph_masks.append(graph_mask)
 
         z = torch.stack(zs, dim=1)                # (B,F,d_model)
         fused, gates = self.fusion(z)
 
         # 线性旁路 + 展平通道分支
-        skip = x.mean(dim=1).reshape(b, -1)       # (B, C*F)
+        skip = self._masked_mean(x, time_mask, dim=1).reshape(b, -1)
         flat = torch.stack(flats, dim=0).mean(dim=0)   # (B, C*d)，跨频段平均
         fused = fused + self.skip_proj(skip) + self.flat_proj(flat)
 
@@ -121,6 +155,8 @@ class BADGFormer(nn.Module):
                 "band_gates": gates,
                 "a_learn": a_learns,
                 "a_logits": a_logits_list,
+                "graph_masks": graph_masks,
+                "time_mask": time_mask,
                 "features": fused,
             }
         return logits

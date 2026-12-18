@@ -27,6 +27,11 @@ cd "$ROOT"
 
 LOG_FILE="$LOG_DIR/badgformer_loso_seed${SEED}_$(date +%Y%m%d_%H%M).log"
 
+CACHE_ARGS=()
+if [ "${FORCE_CACHE:-0}" = "1" ]; then
+    CACHE_ARGS+=(--force-cache)
+fi
+
 PYTHONPATH="$ROOT/code" python -u -m src.training.train_loso \
     --data-root "$DATA_ROOT" \
     --out "$OUT" \
@@ -44,6 +49,7 @@ PYTHONPATH="$ROOT/code" python -u -m src.training.train_loso \
     --lambda-proto "${L_PROTO:-0.0}" \
     --lambda-sparse "${L_SPARSE:-0.0}" \
     --lambda-temporal "${L_TEMPORAL:-0.0}" \
+    "${CACHE_ARGS[@]}" \
     "$@" \
     2>&1 | tee "$LOG_FILE"
 

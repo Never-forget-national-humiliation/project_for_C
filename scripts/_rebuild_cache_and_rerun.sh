@@ -10,7 +10,7 @@ cd results/SEED_LOSO || exit 1
 [ -d BADGFormer-Full_seed2024 ] && mv BADGFormer-Full_seed2024 BADGFormer-Full-zscore_seed2024
 cd /root/autodl-tmp/project_for_C || exit 1
 
-rm -f /root/autodl-tmp/SEED/cache/seed_de_1s.npz
+rm -f /root/autodl-tmp/SEED/cache/seed_de_1s_padded.npz
 echo "旧缓存已删除，开始重建并训练..."
 export OUT=/root/autodl-tmp/project_for_C/results/SEED_LOSO/BADGFormer-ERM80_seed2024
 export EPOCHS=80 BATCH=16 SESSIONS=1

@@ -5,7 +5,7 @@ BADG-Former · SEED 跨被试 LOSO 训练入口。
 用法（服务器）：
     cd /root/autodl-tmp/project_for_C
     python -m code.src.training.train_loso \
-        --cache $DATA_ROOT/SEED/cache/seed_de_1s.npz \
+        --cache $DATA_ROOT/SEED/cache/seed_de_1s_padded.npz \
         --out results/SEED_LOSO/BADGFormer_seed2024 \
         --epochs 30 --batch-size 16 --seed 2024
 
@@ -58,22 +58,30 @@ class TrialDataset(Dataset):
         return len(self.indices)
 
     def __getitem__(self, i):
-        x, y = self.base[self.indices[i]]
+        index = int(self.indices[i])
+        x, y = self.base[index]
+        mask = self.base.mask_at(index).copy()
         if self.train and self.crop_ratio < 1.0:
-            t = x.shape[0]
-            crop = max(16, int(t * self.crop_ratio))
-            start = np.random.randint(0, t - crop + 1)
-            x = x[start:start + crop]
-        return torch.from_numpy(x), y
+            valid_t = int(mask.sum())
+            crop = max(16, int(valid_t * self.crop_ratio))
+            crop = min(crop, valid_t)
+            start = np.random.randint(0, valid_t - crop + 1)
+            cropped = np.zeros_like(x)
+            cropped[:crop] = x[start:start + crop]
+            x = cropped
+            mask = np.zeros_like(mask)
+            mask[:crop] = True
+        return torch.from_numpy(x), y, torch.from_numpy(mask)
 
 
 def evaluate(model, loader, device, num_classes):
     model.eval()
     preds, labels, feats, gates = [], [], [], []
     with torch.no_grad():
-        for x, y in loader:
+        for x, y, time_mask in loader:
             x = x.to(device)
-            logits, aux = model(x, return_aux=True)
+            time_mask = time_mask.to(device=device, dtype=torch.bool)
+            logits, aux = model(x, time_mask=time_mask, return_aux=True)
             preds.append(logits.argmax(1).cpu().numpy())
             labels.append(np.asarray(y))
             feats.append(aux["features"].cpu().numpy())
@@ -92,6 +100,8 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--data-root", default=os.environ.get("DATA_ROOT", "/root/autodl-tmp"))
     p.add_argument("--cache", default=None)
+    p.add_argument("--force-cache", action="store_true",
+                   help="从原始 .mat 重建缓存，保留每个 trial 的全部窗口")
     p.add_argument("--out", default="results/SEED_LOSO/BADGFormer")
     p.add_argument("--epochs", type=int, default=30)
     p.add_argument("--batch-size", type=int, default=16)
@@ -136,6 +146,13 @@ def main():
     p.add_argument("--debug", action="store_true")
     args = p.parse_args()
 
+    if args.graph_stride < 1:
+        p.error("--graph-stride 必须为正整数")
+    if args.val_subjects < 0:
+        p.error("--val-subjects 不能为负数")
+    if args.no_graph and (args.lambda_sparse > 0 or args.lambda_temporal > 0):
+        p.error("--no-graph 不能同时启用图稀疏或图时序正则")
+
     if args.graph_topk > 0 and args.lambda_sparse > 0 and args.sparse_mode == "topk_tail":
         print("[警告] 硬 top-k 与 topk_tail 同时开启：top-k 之外的质量恒为 0，"
               "该惩罚没有梯度。如需在硬 top-k 内继续锐化，请用 --sparse-mode entropy。")
@@ -144,8 +161,9 @@ def main():
     np.random.seed(args.seed)
     device = torch.device(args.device)
 
-    cache = args.cache or os.path.join(args.data_root, "SEED", "cache", "seed_de_1s.npz")
-    build_cache(os.path.join(args.data_root, "SEED", "Preprocessed_EEG"), cache)
+    cache = args.cache or os.path.join(args.data_root, "SEED", "cache", "seed_de_1s_padded.npz")
+    build_cache(os.path.join(args.data_root, "SEED", "Preprocessed_EEG"),
+                cache, force=args.force_cache)
     sessions = [int(s) for s in args.sessions.split(",") if s.strip()]
     base = SEEDTrials(cache, sessions=sessions)
     print(f"[数据] 使用 session {sessions}")
@@ -157,12 +175,14 @@ def main():
         subjects = subjects[:2]
         args.epochs = 1
 
-    print(f"[数据] {len(base)} trials, 被试 {subjects}, 特征 {base.X.shape[1:]}")
+    print(f"[数据] {len(base)} trials, 被试 {subjects}, 特征 {base.X.shape[1:]}, "
+          f"有效窗口 {int(base.lengths.min())}..{int(base.lengths.max())}")
 
     os.makedirs(args.out, exist_ok=True)
     per_subject = {}
     all_preds, all_labels, all_feats, all_gates = [], [], [], []
     adj_sum = None
+    adj_count = None
     t0 = time.time()
 
     for fold, test_subj in enumerate(subjects, 1):
@@ -214,9 +234,11 @@ def main():
         for ep in range(1, args.epochs + 1):
             model.train()
             total, nb = 0.0, 0
-            for x, y in train_loader:
-                x, y = x.to(device), y.to(device).long()
-                logits, aux = model(x, return_aux=True)
+            for x, y, time_mask in train_loader:
+                x = x.to(device)
+                y = y.to(device).long()
+                time_mask = time_mask.to(device=device, dtype=torch.bool)
+                logits, aux = model(x, time_mask=time_mask, return_aux=True)
                 loss = ce(logits, y)
                 if args.lambda_supcon > 0:
                     loss = loss + args.lambda_supcon * supcon(
@@ -229,12 +251,14 @@ def main():
                     # 默认改用 top-k 尾部质量（见 objectives.graph_sparsity_penalty）。
                     pen = graph_sparsity_penalty(
                         args.sparse_mode, aux.get("a_logits"), aux.get("a_learn"),
-                        k=args.sparse_k)
+                        k=args.sparse_k, masks=aux.get("graph_masks"))
                     if pen is not None:
                         loss = loss + args.lambda_sparse * pen
                 if args.lambda_temporal > 0:
                     loss = loss + args.lambda_temporal * sum(
-                        graph_temporal_smoothness(a) for a in aux["a_learn"]) / len(aux["a_learn"])
+                        graph_temporal_smoothness(a, m)
+                        for a, m in zip(aux["a_learn"], aux["graph_masks"])
+                    ) / len(aux["a_learn"])
                 opt.zero_grad()
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
@@ -282,12 +306,18 @@ def main():
 
         if adj_sum is None:
             adj_sum = np.zeros((base.X.shape[3], base.X.shape[2], base.X.shape[2]), dtype=np.float64)
+            adj_count = np.zeros(base.X.shape[3], dtype=np.float64)
         model.eval()
         with torch.no_grad():
-            xb, _ = next(iter(test_loader))
-            _, aux = model(xb.to(device), return_aux=True)
-            for bi, a in enumerate(aux["a_learn"]):
-                adj_sum[bi] += a.mean(dim=(0, 1)).cpu().numpy()
+            for xb, _yb, xmask in test_loader:
+                xb = xb.to(device)
+                xmask = xmask.to(device=device, dtype=torch.bool)
+                _, aux = model(xb, time_mask=xmask, return_aux=True)
+                for bi, (a, amask) in enumerate(zip(aux["a_learn"], aux["graph_masks"])):
+                    valid = amask.bool()
+                    if bool(valid.any()):
+                        adj_sum[bi] += a[valid].sum(dim=0).cpu().numpy()
+                        adj_count[bi] += float(valid.sum().item())
 
     accs = [v["acc"] for v in per_subject.values()]
     f1s = [v["macro_f1"] for v in per_subject.values()]
@@ -320,7 +350,8 @@ def main():
     np.save(os.path.join(args.out, "features.npy"), feats)
     np.save(os.path.join(args.out, "band_gates.npy"), gates)
     if adj_sum is not None:
-        np.save(os.path.join(args.out, "adjacency.npy"), (adj_sum / max(len(subjects), 1)).astype(np.float32))
+        denom = np.maximum(adj_count[:, None, None], 1.0)
+        np.save(os.path.join(args.out, "adjacency.npy"), (adj_sum / denom).astype(np.float32))
 
     print(f"\n===== 完成 =====")
     print(f"mean acc {metrics['mean_acc']} ± {metrics['std_acc']}")

@@ -2,6 +2,8 @@
 """
 BADG-Former · 窗口级（segment-level）LOSO 训练。
 
+该入口保留用于历史复现，主实验请使用 train_loso.py。
+
 与 train_loso.py 的区别：
 - 每个样本是一个长度为 K 的片段（默认 K=16），而不是整个 trial
 - 训练样本数从 ~210 放大到 ~2000+，与 LibEER 基线的窗口级训练对齐
@@ -81,6 +83,7 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--data-root", default=os.environ.get("DATA_ROOT", "/root/autodl-tmp"))
     p.add_argument("--cache", default=None)
+    p.add_argument("--force-cache", action="store_true")
     p.add_argument("--out", default="results/SEED_LOSO/BADGFormer-SEG")
     p.add_argument("--sessions", default="1")
     p.add_argument("--seg-len", type=int, default=16)
@@ -109,10 +112,12 @@ def main():
     np.random.seed(args.seed)
     device = torch.device(args.device)
 
-    cache = args.cache or os.path.join(args.data_root, "SEED", "cache", "seed_de_1s.npz")
-    build_cache(os.path.join(args.data_root, "SEED", "Preprocessed_EEG"), cache)
+    cache = args.cache or os.path.join(args.data_root, "SEED", "cache", "seed_de_1s_padded.npz")
+    build_cache(os.path.join(args.data_root, "SEED", "Preprocessed_EEG"),
+                cache, force=args.force_cache)
     sessions = [int(s) for s in args.sessions.split(",") if s.strip()]
     base = SEEDTrials(cache, sessions=sessions)
+    print("[提示] train_loso_seg.py 为历史复现入口，主实验请使用 train_loso.py。")
 
     # 时间维平滑（近似 LibEER 的 LDS 平滑）
     if args.smooth and args.smooth > 1:
@@ -135,8 +140,12 @@ def main():
     for fold, test_subj in enumerate(subjects, 1):
         tr_idx = np.where(base.subject != test_subj)[0]
         te_idx = np.where(base.subject == test_subj)[0]
-        tr_segs, tr_y, tr_tid, tr_fc = build_segments(base.X, base.y, tr_idx, args.seg_len)
-        te_segs, te_y, te_tid, te_fc = build_segments(base.X, base.y, te_idx, args.seg_len)
+        tr_segs, tr_y, tr_tid, tr_fc = build_segments(
+            base.X, base.y, tr_idx, args.seg_len, lengths=base.lengths
+        )
+        te_segs, te_y, te_tid, te_fc = build_segments(
+            base.X, base.y, te_idx, args.seg_len, lengths=base.lengths
+        )
         tr_loader = DataLoader(SegDataset(tr_segs, tr_y, tr_tid, tr_fc),
                                batch_size=args.batch_size, shuffle=True,
                                num_workers=2, drop_last=False)

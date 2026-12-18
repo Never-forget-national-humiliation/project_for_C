@@ -43,6 +43,10 @@ class TriFactorGraph(nn.Module):
         eps: float = 1e-8,
     ):
         super().__init__()
+        if graph_stride < 1:
+            raise ValueError("graph_stride 必须为正整数")
+        if n_channels < 1 or n_bands < 1:
+            raise ValueError("n_channels 和 n_bands 必须为正整数")
         self.n_channels = n_channels
         self.n_bands = n_bands
         self.fc_topk = topk if fc_topk is None else fc_topk
@@ -56,6 +60,10 @@ class TriFactorGraph(nn.Module):
         prior = np.load(prior_path).astype(np.float32)
         # 不能用 abs：负相关边会被翻成最强正边。这里只保留正相关。
         prior = np.clip(prior, 0.0, None)
+        if prior.shape != (n_channels, n_channels):
+            raise ValueError(
+                f"先验图形状 {prior.shape} 与 n_channels={n_channels} 不匹配"
+            )
         np.fill_diagonal(prior, 1.0)
         prior = prior / (prior.sum(axis=1, keepdims=True) + 1e-8)
         self.register_buffer("prior", torch.from_numpy(prior), persistent=False)
@@ -69,7 +77,13 @@ class TriFactorGraph(nn.Module):
         # 温度系数：初始 exp(1.0)≈2.72，让 A_learn 不再近似均匀
         self.logit_scale = nn.Parameter(torch.tensor(1.0))
 
-    def forward(self, x_band: torch.Tensor, band_idx: int, fc: torch.Tensor | None = None):
+    def forward(
+        self,
+        x_band: torch.Tensor,
+        band_idx: int,
+        fc: torch.Tensor | None = None,
+        time_mask: torch.Tensor | None = None,
+    ):
         """
         x_band: (B, T, C) 单个频段的逐窗 DE 特征
         fc    : (B, C, C) 可选，试次级功能连接（窗口级训练时由外部传入，
@@ -80,12 +94,23 @@ class TriFactorGraph(nn.Module):
             A_logits: (B, Tg, C, C) softmax 前的未归一化 logits（ℓ2,1 正则用）
         """
         B, T, C = x_band.shape
+        if time_mask is None:
+            time_mask = torch.ones(B, T, dtype=torch.bool, device=x_band.device)
+        if time_mask.shape != (B, T):
+            raise ValueError(f"time_mask shape {tuple(time_mask.shape)} != {(B, T)}")
+        if fc is not None and fc.shape != (B, C, C):
+            raise ValueError(f"fc shape {tuple(fc.shape)} != {(B, C, C)}")
+        valid = time_mask.to(dtype=x_band.dtype)
 
         # ---- A_FC：优先用外部传入的试次级 FC ----
         if fc is None:
-            xc = x_band - x_band.mean(dim=1, keepdim=True)
-            std = xc.std(dim=1, unbiased=False) + self.eps          # (B, C)
-            cov = torch.bmm(xc.transpose(1, 2), xc) / max(T - 1, 1)  # (B, C, C)
+            denom = valid.sum(dim=1, keepdim=True).clamp_min(1.0)
+            mean = (x_band * valid.unsqueeze(-1)).sum(dim=1) / denom
+            xc = (x_band - mean.unsqueeze(1)) * valid.unsqueeze(-1)
+            denom_cov = (denom - 1.0).clamp_min(1.0)
+            cov = torch.bmm(xc.transpose(1, 2), xc) / denom_cov.view(B, 1, 1)
+            var = (xc * xc).sum(dim=1) / denom
+            std = var.clamp_min(0.0).sqrt() + self.eps
             fc = cov / (std.unsqueeze(2) * std.unsqueeze(1))
             fc = torch.relu(fc)
             if self.fc_topk > 0:
@@ -94,6 +119,7 @@ class TriFactorGraph(nn.Module):
 
         # ---- A_learn：逐窗动态图（按 stride 降采样）----
         xs = x_band[:, :: self.stride, :]                        # (B, Tg, C)
+        graph_mask = time_mask[:, :: self.stride]
         e = self.node_emb[band_idx].view(1, 1, C, -1) + self.feat_mlp(xs.unsqueeze(-1))
         scores_logits = torch.einsum("btid,btjd->btij", e, e) / (e.size(-1) ** 0.5)
         # 温度缩放：让可学习图变尖锐
@@ -105,6 +131,7 @@ class TriFactorGraph(nn.Module):
             sparse.scatter_(-1, idx, vals)
             scores = sparse
         a_learn = torch.softmax(scores, dim=-1)                    # (B, Tg, C, C)
+        a_learn = a_learn * graph_mask[:, :, None, None].to(a_learn.dtype)
 
         # ---- 融合 ----
         alpha = torch.softmax(self.alpha, dim=0)
@@ -120,5 +147,6 @@ class TriFactorGraph(nn.Module):
             a_full = a.repeat_interleave(self.stride, dim=1)[:, :T]
         else:
             a_full = a
-        return a_full, a_learn, scores_logits
+        a_full = a_full * time_mask[:, :, None, None].to(a_full.dtype)
+        return a_full, a_learn, scores_logits, graph_mask
 

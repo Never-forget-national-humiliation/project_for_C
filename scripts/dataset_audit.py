@@ -2,7 +2,7 @@
 """数据审计：生成 dataset_manifest.json。
 
 回应外部评审的三点质疑：
-1. 缓存 `seed_de_1s.npz` 是否真的包含 session 1/2/3；
+1. 缓存 `seed_de_1s_padded.npz` 是否真的包含 session 1/2/3；
 2. 总 trial 数、各 session / 各被试的 trial 数；
 3. 当前缓存是否仍受"截断到最短 trial"影响，截断损失多少。
 
@@ -31,7 +31,7 @@ sys.path.insert(0, os.path.join(ROOT, "code"))
 from src.data.seed_dataset import _FILE_TO_SESSION  # noqa: E402
 
 CACHE = os.environ.get(
-    "SEED_CACHE", "/root/autodl-tmp/SEED/cache/seed_de_1s.npz")
+    "SEED_CACHE", "/root/autodl-tmp/SEED/cache/seed_de_1s_padded.npz")
 EEG_DIR = os.environ.get(
     "SEED_RAW", "/root/autodl-tmp/SEED/Preprocessed_EEG")
 OUT = os.path.join(ROOT, "docs", "evidence", "dataset_manifest.json")
@@ -75,21 +75,29 @@ def original_window_counts(eeg_dir: str) -> dict:
 def main():
     d = np.load(CACHE, allow_pickle=True)
     X, y, subj = d["X"], d["y"], d["subject"]
+    lengths_present = "lengths" in d.files
+    lengths = (np.asarray(d["lengths"], dtype=np.int64)
+               if lengths_present else np.full(len(y), X.shape[1]))
     files = [str(f) for f in d["files"]]
     sess = np.asarray([_FILE_TO_SESSION.get(f.split("/")[-1], 0) for f in files])
 
-    t_min = int(X.shape[1])
+    cached_t = int(X.shape[1])
+    if lengths.shape != (len(y),):
+        raise ValueError(f"lengths shape {lengths.shape} != {(len(y),)}")
+    if np.any(lengths <= 0) or np.any(lengths > cached_t):
+        raise ValueError("lengths must be positive and no larger than cached T")
     orig = original_window_counts(EEG_DIR)
 
-    # 精确的窗口保留比例：按每个 trial 的原始窗口数与截断后窗口数加权
+    # 与原始 .mat 的窗口数逐 trial 对齐。新缓存保留全部窗口，旧缓存则按
+    # cached_t 截断，因此同一字段可以继续用于历史审计对比。
     total_orig = total_kept = unaffected = n_trials_total = 0
     for f in files:
         info = orig["per_file"][f.split("/")[-1]]
         for w in info["windows_list"]:      # 逐 trial 精确统计
             n_trials_total += 1
             total_orig += w
-            total_kept += min(w, t_min)
-            unaffected += 1 if w <= t_min else 0
+            total_kept += int(w) if lengths_present else min(w, cached_t)
+            unaffected += 1 if lengths_present or w <= cached_t else 0
 
     with open(CACHE, "rb") as fh:
         h = hashlib.md5()
@@ -118,14 +126,20 @@ def main():
         "feature_dtype": str(X.dtype),
         "has_nan": bool(np.isnan(X).any()),
         "has_inf": bool(np.isinf(X).any()),
-        "cached_windows_per_trial": t_min,
+        "lengths_present": lengths_present,
+        "valid_windows_total": int(lengths.sum()),
+        "padding_ratio": round(float(1.0 - lengths.sum() / max(len(lengths) * X.shape[1], 1)), 4),
+        "cached_windows_per_trial": cached_t,
+        "cached_max_windows": cached_t,
         "original_windows": orig["windows"],
         "original_window_histogram": orig["histogram"],
         "truncation": {
-            "cached_T": t_min,
+            "cached_T": cached_t,
             "window_kept_ratio": round(total_kept / total_orig, 4),
             "trials_unaffected_ratio": round(unaffected / max(n_trials_total, 1), 4),
-            "note": "逐 trial 精确统计（每个 .mat 内 15 个 trial 的窗口数分别计入）",
+            "note": ("当前缓存保留每个 trial 的全部窗口并在右侧补零；"
+                     "旧缓存才会把窗口截断到 cached_T。" if lengths_present else
+                     "旧缓存按每个 trial 的窗口数截断到 cached_T。"),
         },
     }
 
@@ -139,9 +153,10 @@ def main():
     print(f"  session_counts={manifest['session_counts']}")
     print(f"  labels={manifest['label_counts']}  shape={manifest['feature_shape']} "
           f"nan={manifest['has_nan']} inf={manifest['has_inf']}")
-    print(f"  缓存 T={t_min}；原始窗口 min/median/max="
+    print(f"  缓存 T={cached_t}；原始窗口 min/median/max="
           f"{orig['windows']['min']}/{orig['windows']['median']}/{orig['windows']['max']}")
-    print(f"  窗口保留比例≈{manifest['truncation']['window_kept_ratio']}")
+    print(f"  有效窗口={manifest['valid_windows_total']}；补零比例≈{manifest['padding_ratio']}；"
+          f"窗口保留比例≈{manifest['truncation']['window_kept_ratio']}")
 
 
 if __name__ == "__main__":

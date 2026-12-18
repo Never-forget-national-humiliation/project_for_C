@@ -43,11 +43,25 @@ class TemporalEncoder(nn.Module):
         self.encoder = nn.TransformerEncoder(layer, num_layers=num_layers)
         self.norm = nn.LayerNorm(d_model)
 
-    def forward(self, h: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        h: torch.Tensor,
+        time_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         # h: (B,T,d_in)
         t = h.size(1)
         z = self.proj(h) + self.pos[:, :t]
-        return self.norm(self.encoder(z))
+        key_padding_mask = None if time_mask is None else ~time_mask.bool()
+        if key_padding_mask is not None:
+            # PyTorch attention has no valid key for a fully padded query row and
+            # can produce NaNs there. Replace those rows after the encoder as well
+            # as before it so masked pooling never sees NaNs.
+            valid = ~key_padding_mask
+            z = z.masked_fill(~valid.unsqueeze(-1), 0.0)
+        z = self.encoder(z, src_key_padding_mask=key_padding_mask)
+        if key_padding_mask is not None:
+            z = z.masked_fill(~valid.unsqueeze(-1), 0.0)
+        return self.norm(z)
 
 
 class BandFusion(nn.Module):

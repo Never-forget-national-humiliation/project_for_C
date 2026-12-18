@@ -2,7 +2,7 @@
 """线性基线（可在论文中作为 sanity floor）。
 
 口径（必须和深度模型区分开）：
-    输入是 **trial 级时间平均 DE**（每个 trial 对 185 个窗口取均值 → 310 维），
+    输入是 **trial 级时间平均 DE**（只对每个 trial 的有效窗口取均值 → 310 维），
     不是逐窗序列。它是 "trial-level temporal-average linear probe"，
     不能描述成与 BADG-Former 等价的数据协议。
 
@@ -36,7 +36,7 @@ sys.path.insert(0, os.path.join(ROOT, "code"))
 
 from src.data.seed_dataset import SEEDTrials  # noqa: E402
 
-CACHE = os.environ.get("SEED_CACHE", "/root/autodl-tmp/SEED/cache/seed_de_1s.npz")
+CACHE = os.environ.get("SEED_CACHE", "/root/autodl-tmp/SEED/cache/seed_de_1s_padded.npz")
 
 
 def make_clf(name: str, C: float = 1.0):
@@ -45,7 +45,7 @@ def make_clf(name: str, C: float = 1.0):
     if name == "logreg":
         return LogisticRegression(max_iter=5000, C=C)
     if name == "linsvm":
-        return LinearSVC(C=C, max_iter=20000)
+        return LinearSVC(C=C, dual=False, max_iter=100000, tol=1e-4)
     raise ValueError(name)
 
 
@@ -113,7 +113,7 @@ def main():
     grid = [float(v) for v in args.grid.split(",")]
     base = SEEDTrials(CACHE, sessions=sessions)
     N = len(base.y)
-    X = base.X.mean(axis=1).reshape(N, -1).astype(np.float64)
+    X = base.masked_time_mean().reshape(N, -1).astype(np.float64)
     y, subj = base.y, base.subject
 
     tag = "sess" + "-".join(str(s) for s in sessions) + ("" if args.scaler == "std" else "_raw")

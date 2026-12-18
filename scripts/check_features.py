@@ -16,30 +16,30 @@ from sklearn.metrics import accuracy_score, f1_score
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "code")))
 
+from src.data.seed_dataset import SEEDTrials  # noqa: E402
+
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--cache", default="/root/autodl-tmp/SEED/cache/seed_de_1s.npz")
+    ap.add_argument("--cache", default="/root/autodl-tmp/SEED/cache/seed_de_1s_padded.npz")
     ap.add_argument("--sessions", default="1")
     ap.add_argument("--pool", default="mean", choices=["mean", "flatten"])
     args = ap.parse_args()
 
-    d = np.load(args.cache, allow_pickle=True)
-    X, y, subj, files = d["X"], d["y"], d["subject"], d["files"]
-
-    # session 过滤
-    sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "code", "src", "data"))
-    from seed_dataset import _FILE_TO_SESSION
-    sess = np.array([_FILE_TO_SESSION.get(os.path.basename(str(f)), 0) for f in files])
     keep_sessions = [int(s) for s in args.sessions.split(",")]
-    mask = np.isin(sess, keep_sessions)
-    X, y, subj = X[mask], y[mask], subj[mask]
+    base = SEEDTrials(args.cache, sessions=keep_sessions)
+    X, y, subj = base.X, base.y, base.subject
     print(f"trials={len(y)}, shape={X.shape}, sessions={keep_sessions}")
 
     # 池化时间维
     if args.pool == "mean":
-        F = X.mean(axis=1)                     # (N, C, F)
+        F = base.masked_time_mean()            # (N, C, F)
     else:
+        if not np.all(base.lengths == base.lengths[0]):
+            raise ValueError(
+                "pool=flatten 要求所有 trial 等长。当前缓存含 padding，请改用 pool=mean，"
+                "或先制定固定长度窗口协议。"
+            )
         F = X.reshape(X.shape[0], -1)          # (N, T*C*F)
     F = F.reshape(len(F), -1)
 

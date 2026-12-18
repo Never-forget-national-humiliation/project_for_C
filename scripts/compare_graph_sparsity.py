@@ -19,7 +19,7 @@ codex 的 fix 3 要求"把 ℓ2,1 从 softmax 后的概率移到 softmax 前的 
 真实 SEED 特征（需要 cache）::
 
     PYTHONPATH=code python scripts/compare_graph_sparsity.py --source seed \
-        --cache $DATA_ROOT/SEED/cache/seed_de_1s.npz --subjects 1,2,3
+        --cache $DATA_ROOT/SEED/cache/seed_de_1s_padded.npz --subjects 1,2,3
 
 产物
 ----
@@ -63,7 +63,8 @@ def make_synthetic(n=120, t=235, c=62, f=5, seed=0):
     x = rng.standard_normal((len(y), t, c, f)).astype(np.float32)
     for cls in range(3):
         sub = rng.choice(c, size=20, replace=False)
-        x[y == cls][:, :, sub, :] += 1.5
+        rows = np.flatnonzero(y == cls)
+        x[np.ix_(rows, np.arange(t), sub, np.arange(f))] += 1.5
     # AR(1) 平滑，让相邻时间窗的图有连续性
     for i in range(1, t):
         x[:, i] = 0.7 * x[:, i - 1] + 0.3 * x[:, i]
@@ -76,19 +77,22 @@ def load_seed(cache, subjects, sessions="1"):
     keep = np.isin(base.subject, subjects)
     x = base.X[keep].astype(np.float32)
     y = base.y[keep].astype(np.int64)
+    mask = base.window_mask[keep]
     s = base.subject[keep]
     tr = np.isin(s, subjects[:-1])
-    return x[tr], y[tr], x[~tr], y[~tr]
+    return x[tr], y[tr], mask[tr], x[~tr], y[~tr], mask[~tr]
 
 
 @torch.no_grad()
-def graph_stats(model, x, device, k=10):
+def graph_stats(model, x, time_mask, device, k=10):
     model.eval()
-    _, aux = model(x.to(device), return_aux=True)
+    _, aux = model(x.to(device), time_mask=time_mask.to(device), return_aux=True)
     h_norm, supp, mass, mx = [], [], [], []
-    for a in aux["a_learn"]:                      # (B, Tg, C, C)，行和为 1
-        if a.numel() == 0:
+    for a, graph_mask in zip(aux["a_learn"], aux["graph_masks"]):
+        valid = graph_mask.bool()
+        if a.numel() == 0 or not bool(valid.any()):
             continue
+        a = a[valid]
         c = a.size(-1)
         p = a.clamp_min(1e-12)
         h = -(p * p.log()).sum(-1).mean().item()
@@ -103,11 +107,14 @@ def graph_stats(model, x, device, k=10):
         "support_at_uniform": float(np.mean(supp)),
         "topk_mass": float(np.mean(mass)),
         "max_prob": float(np.mean(mx)),
-        "logit_scale": float(torch.exp(model.graphs.logit_scale).item()),
+        "logit_scale": (
+            float(torch.exp(model.graphs.logit_scale).item())
+            if model.graphs is not None else None
+        ),
     }
 
 
-def run_variant(name, lam, xtr, ytr, xev, yev, args, device):
+def run_variant(name, lam, xtr, ytr, mtr, xev, yev, mev, args, device):
     mode, gtopk = VARIANTS[name]
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
@@ -119,17 +126,20 @@ def run_variant(name, lam, xtr, ytr, xev, yev, args, device):
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
     ce = nn.CrossEntropyLoss()
     xtr_t = torch.from_numpy(xtr)
+    mtr_t = torch.from_numpy(mtr)
     ytr_t = torch.from_numpy(np.asarray(ytr))
     losses, t0 = [], time.time()
 
     for step in range(args.steps):
         idx = torch.randint(0, len(ytr), (args.batch_size,))
-        xb, yb = xtr_t[idx].to(device), ytr_t[idx].to(device)
-        logits, aux = model(xb, return_aux=True)
+        xb = xtr_t[idx].to(device)
+        mb = mtr_t[idx].to(device)
+        yb = ytr_t[idx].to(device)
+        logits, aux = model(xb, time_mask=mb, return_aux=True)
         loss = ce(logits, yb)
         if lam > 0 and name in PENALIZED:
             pen = graph_sparsity_penalty(mode, aux.get("a_logits"), aux.get("a_learn"),
-                                        k=args.k)
+                                        k=args.k, masks=aux.get("graph_masks"))
             if pen is not None:
                 loss = loss + lam * pen
         opt.zero_grad()
@@ -140,9 +150,14 @@ def run_variant(name, lam, xtr, ytr, xev, yev, args, device):
 
     model.eval()
     with torch.no_grad():
-        pred = model(torch.from_numpy(xev).to(device)).argmax(-1).cpu().numpy()
+        pred = model(
+            torch.from_numpy(xev).to(device),
+            time_mask=torch.from_numpy(mev).to(device),
+        ).argmax(-1).cpu().numpy()
     acc = float((pred == np.asarray(yev)).mean())
-    stats = graph_stats(model, torch.from_numpy(xev[:32]), device, k=args.k)
+    stats = graph_stats(
+        model, torch.from_numpy(xev[:32]), torch.from_numpy(mev[:32]), device, k=args.k
+    )
     stats.update({
         "variant": name, "mode": mode, "lambda": lam, "graph_topk": gtopk,
         "loss_last50": float(np.mean(losses[-50:])),
@@ -156,7 +171,7 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--source", choices=["synthetic", "seed"], default="synthetic")
     p.add_argument("--cache", default=os.path.join(
-        os.environ.get("DATA_ROOT", "/root/autodl-tmp"), "SEED", "cache", "seed_de_1s.npz"))
+        os.environ.get("DATA_ROOT", "/root/autodl-tmp"), "SEED", "cache", "seed_de_1s_padded.npz"))
     p.add_argument("--subjects", default="1,2,3", help="seed 模式：前 n-1 个训练，最后一个评估")
     p.add_argument("--sessions", default="1")
     p.add_argument("--steps", type=int, default=240)
@@ -177,9 +192,11 @@ def main():
     if args.source == "synthetic":
         xtr, ytr = make_synthetic(seed=args.seed)
         xev, yev = make_synthetic(n=30, seed=args.seed + 1)
+        mtr = np.ones(xtr.shape[:2], dtype=bool)
+        mev = np.ones(xev.shape[:2], dtype=bool)
     else:
         subs = [int(s) for s in args.subjects.split(",")]
-        xtr, ytr, xev, yev = load_seed(args.cache, subs, args.sessions)
+        xtr, ytr, mtr, xev, yev, mev = load_seed(args.cache, subs, args.sessions)
 
     print(f"[数据] source={args.source} train={xtr.shape} eval={xev.shape} device={device}")
     lams = [float(v) for v in args.lams.split(",") if v.strip()]
@@ -190,7 +207,7 @@ def main():
             # lam=0 时惩罚无效，只跑一次，避免重复
             if lam == 0.0 and name in PENALIZED:
                 continue
-            r = run_variant(name, lam, xtr, ytr, xev, yev, args, device)
+            r = run_variant(name, lam, xtr, ytr, mtr, xev, yev, mev, args, device)
             rows.append(r)
             print(f"{name:<12} λ={lam:<4} H_norm={r['H_norm']:.4f} "
                   f"supp={r['support_at_uniform']:.2f} top{args.k}={r['topk_mass']:.4f} "
