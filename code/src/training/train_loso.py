@@ -4,7 +4,7 @@ BADG-Former · SEED 跨被试 LOSO 训练入口。
 
 用法（服务器）：
     cd /root/autodl-tmp/project_for_C
-    python -m code.src.training.train_loso \
+    PYTHONPATH=code python -m src.training.train_loso \
         --cache $DATA_ROOT/SEED/cache/seed_de_1s_padded.npz \
         --out results/SEED_LOSO/BADGFormer_seed2024 \
         --epochs 30 --batch-size 16 --seed 2024
@@ -148,6 +148,10 @@ def main():
 
     if args.graph_stride < 1:
         p.error("--graph-stride 必须为正整数")
+    if args.epochs < 1 or args.batch_size < 1 or args.repeat < 1:
+        p.error("--epochs、--batch-size 和 --repeat 必须为正整数")
+    if not 0 < args.crop_ratio <= 1:
+        p.error("--crop-ratio 必须位于 (0, 1]")
     if args.val_subjects < 0:
         p.error("--val-subjects 不能为负数")
     if args.no_graph and (args.lambda_sparse > 0 or args.lambda_temporal > 0):
@@ -166,11 +170,16 @@ def main():
                 cache, force=args.force_cache)
     sessions = [int(s) for s in args.sessions.split(",") if s.strip()]
     base = SEEDTrials(cache, sessions=sessions)
+    if len(base) == 0:
+        raise ValueError(f"sessions={sessions} 筛选后没有 trial")
     print(f"[数据] 使用 session {sessions}")
 
     subjects = sorted(np.unique(base.subject).tolist())
     if args.subjects:
         subjects = [int(s) for s in args.subjects.split(",")]
+        missing = sorted(set(subjects) - set(np.unique(base.subject).tolist()))
+        if missing:
+            raise ValueError(f"指定被试不存在于当前缓存: {missing}")
     if args.debug:
         subjects = subjects[:2]
         args.epochs = 1

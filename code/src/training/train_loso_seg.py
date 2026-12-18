@@ -122,7 +122,13 @@ def main():
     # 时间维平滑（近似 LibEER 的 LDS 平滑）
     if args.smooth and args.smooth > 1:
         from scipy.ndimage import uniform_filter1d
-        base.X = uniform_filter1d(base.X, size=args.smooth, axis=1, mode="nearest").astype(np.float32)
+        valid = base.window_mask.astype(np.float32)
+        numerator = uniform_filter1d(
+            base.X * valid[:, :, None, None], size=args.smooth, axis=1, mode="nearest"
+        )
+        denominator = uniform_filter1d(valid, size=args.smooth, axis=1, mode="nearest")
+        base.X = (numerator / np.maximum(denominator[:, :, None, None], 1e-6)).astype(np.float32)
+        base.X[~base.window_mask] = 0.0
         print(f"[数据] 已做时间平滑，窗口={args.smooth}")
 
     subjects = sorted(np.unique(base.subject).tolist())

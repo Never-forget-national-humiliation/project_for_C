@@ -11,7 +11,7 @@ SEED 数据集读取与 DE 特征提取。
     files: (N_trials,) str               # 来源文件名
 
 设计要点：
-- 1 秒窗、1 秒步长（T=235）
+- 1 秒窗、1 秒步长（SEED 原始 trial 的窗口数通常约为 185--265）
 - 5 频段 δ θ α β γ
 - DE = 0.5 * log(2πe σ²)，σ² 为该频段带通后的窗内方差
 - 不做按试次 z-score（会抹掉绝对功率信息）；如需标准化，应在训练集上按 (通道,频段) 统计
@@ -95,8 +95,10 @@ def build_cache(eeg_dir: str, cache_path: str, force: bool = False) -> str:
         keys = [k for k in m if not k.startswith("__")]
         # 按 trial 数字排序，保证与 label.mat 的 15 个标签一一对应
         keys.sort(key=lambda k: int("".join(ch for ch in k if ch.isdigit()) or 0))
-        if len(keys) != 15:
-            print(f"  [警告] {fname} 有 {len(keys)} 个 trial（应为 15）")
+        if len(keys) != len(trial_labels):
+            raise ValueError(
+                f"{fname} 有 {len(keys)} 个 trial，但 label.mat 有 {len(trial_labels)} 个标签"
+            )
 
         for ti, k in enumerate(keys):
             trial = np.asarray(m[k], dtype=np.float64)  # (62, 47001)
@@ -105,7 +107,7 @@ def build_cache(eeg_dir: str, cache_path: str, force: bool = False) -> str:
             # 注意：不做按试次 z-score！情绪判别信息主要在 DE 的绝对水平上，
             # 按时间维去均值会把信号一起减掉（实测掉 20 个点）。
             X.append(x.astype(np.float32))
-            Y.append(trial_labels[ti] if ti < len(trial_labels) else 0)
+            Y.append(trial_labels[ti])
             S.append(subj)
             FN.append(fname)
         if fi % 5 == 0 or fi == len(files):
@@ -167,7 +169,12 @@ class SEEDTrials:
         X, y, subj = d["X"], d["y"], d["subject"]
         if X.ndim != 4:
             raise ValueError(f"缓存 X 应为四维 (N,T,C,F)，实际为 {X.shape}")
+        n = len(y)
+        if X.shape[0] != n or np.asarray(subj).shape != (n,):
+            raise ValueError("缓存 X、y、subject 的 trial 数不一致")
         files = d["files"]
+        if np.asarray(files).shape != (n,):
+            raise ValueError("缓存 files 与 y 的 trial 数不一致")
         if "lengths" in d.files:
             lengths = np.asarray(d["lengths"], dtype=np.int64)
         else:
@@ -184,6 +191,8 @@ class SEEDTrials:
             sess = np.asarray(d["session"])
         else:
             sess = np.array([_FILE_TO_SESSION.get(os.path.basename(str(f)), 0) for f in files])
+        if sess.shape != (n,):
+            raise ValueError("缓存 session 与 y 的 trial 数不一致")
 
         mask = np.ones(len(y), dtype=bool)
         if subjects is not None:

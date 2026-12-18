@@ -52,6 +52,9 @@ def build_segments(
     segs, labels, tids, fcs = [], [], [], []
     if lengths is None:
         lengths = np.full(len(y), X.shape[1], dtype=np.int64)
+    lengths = np.asarray(lengths, dtype=np.int64)
+    if lengths.shape != (len(y),):
+        raise ValueError(f"lengths shape {lengths.shape} != {(len(y),)}")
     for i in indices:
         x = X[i]
         t = min(int(lengths[i]), x.shape[0])

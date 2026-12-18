@@ -94,6 +94,10 @@ class TriFactorGraph(nn.Module):
             A_logits: (B, Tg, C, C) softmax 前的未归一化 logits（ℓ2,1 正则用）
         """
         B, T, C = x_band.shape
+        if C != self.n_channels:
+            raise ValueError(f"通道数 {C} != n_channels={self.n_channels}")
+        if not 0 <= band_idx < self.n_bands:
+            raise ValueError(f"band_idx {band_idx} 超出 [0, {self.n_bands})")
         if time_mask is None:
             time_mask = torch.ones(B, T, dtype=torch.bool, device=x_band.device)
         if time_mask.shape != (B, T):

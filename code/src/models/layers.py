@@ -50,6 +50,8 @@ class TemporalEncoder(nn.Module):
     ) -> torch.Tensor:
         # h: (B,T,d_in)
         t = h.size(1)
+        if t > self.pos.size(1):
+            raise ValueError(f"时间长度 {t} 超过位置编码上限 {self.pos.size(1)}")
         z = self.proj(h) + self.pos[:, :t]
         key_padding_mask = None if time_mask is None else ~time_mask.bool()
         if key_padding_mask is not None:

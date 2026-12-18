@@ -100,6 +100,8 @@ class BADGFormer(nn.Module):
         fc: (B, F, C, C) 可选，试次级功能连接（窗口级训练时用）
         """
         b, t, c, f = x.shape
+        if fc is not None and fc.shape != (b, f, c, c):
+            raise ValueError(f"fc shape {tuple(fc.shape)} != {(b, f, c, c)}")
         if time_mask is None:
             time_mask = torch.ones(b, t, dtype=torch.bool, device=x.device)
         if time_mask.shape != (b, t):
