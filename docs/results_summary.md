@@ -1,8 +1,28 @@
 # 结果状态摘要
 
-> 更新：2026-12-09。上一版写的"没有运行真实 EEG 训练"已过时。
+> 更新：2026-12-19。codex_repair 修复缓存（padded，T_max=265）后的重训结果已产出（seed 2024）；
+> 多 seed 补课队列正在运行（deadline 2026-12-19 13:00）。
 
-## 已有正式结果（严格 source-only LOSO，15 折）
+## codex_repair 修复缓存后的结果（padded 缓存，seed 2024）
+
+协议：严格 source-only LOSO（15 折，session 1，225 trials）；每折从源被试轮换留 1 个（15 trials）做内部验证按 val macro-F1 选 epoch；目标被试不参与训练/选模型。
+
+| 配置 | acc | macro-F1 | 备注 |
+|---|---|---|---|
+| 默认主配置（gate 融合 + 稠密图，无辅助损失） | 0.5022 ± 0.1231 | 0.4015 ± 0.1511 | 15.78 min，394,340 参数 |
+| R0 无图 + 等权融合 | 0.5022 ± 0.1509 | 0.4042 ± 0.1895 | 12.99 min，有效参数 389,072 |
+| R1 + 逐频段动态图 | 0.5155 ± 0.1391 | 0.4152 ± 0.1748 | 15.92 min，394,340 |
+| R2 + 硬 top-10 | 0.5333 ± 0.1380 | 0.4406 ± 0.1816 | 16.17 min |
+| R3 + 时序约束 λ=1e-3 | 0.5333 ± 0.1380 | 0.4406 ± 0.1816 | **与 R2 预测完全相同，仍为空测** |
+
+附注：
+- R3 与 R2 的 `predictions.npy` md5 相同（`9983edfb…`），`adjacency.npy` 不同
+  （`fc36e4ef…` vs `8be5dc6a…`）→ λ=1e-3 仍小于可测阈值（problems.md P2 未解决）。
+- 上表均为单 seed（2024），不能与旧 185 窗截断版（下表，已作废）直接比较。
+- 多 seed（2025/2026）、R4、λ∈{1,10,100} 扫描、epoch 预算 E30/E100、3-session
+  已排入 `queue_badgformer_codex_repair_multiseed.sh` 夜间队列。
+
+## 已有正式结果（严格 source-only LOSO，15 折，LibEER 基线）
 
 协议：目标被试不参与训练、验证、归一化、checkpoint 选择。
 
@@ -12,9 +32,9 @@
 | LibEER-RGNN | LibEER `de_lds` | 0.4790 ± 0.1070 | 0.3754 ± 0.1171 | 0.4667 ± 0.1155 | 0.3577 ± 0.1318 | 2024 |
 
 注意：这两个基线用的是 LibEER 自己的 `de_lds` 特征管线，与 BADG-Former 的
-`seed_dataset.py` DE 管线不同，**不能与下表横向比较**。
+`seed_dataset.py` DE 管线不同，**不能与上表横向比较**。
 
-## BADG-Former R0–R3（本仓库 DE 管线，185 窗截断版）
+## BADG-Former R0–R3（旧 185 窗截断版，已作废，仅留档）
 
 | 配置 | acc | macro-F1 | 备注 |
 |---|---|---|---|
@@ -47,5 +67,7 @@
 - `problems.md`：待决策问题（含证据与候选方案）
 - `questions.md`：与 Codex 方案的逐条差异
 - `CHANGELOG.md`：每轮改动与原因
-- `logs/exp_20261209_badgformer_R0_R3.md`：消融实验记录
+- `logs/exp_20261209_badgformer_R0_R3.md`：旧 185 窗截断版消融实验记录
+- `docs/evidence/exp_20261218_badgformer_codex_repair_main.md`：codex_repair 缓存后的正式训练记录
+- `docs/evidence/exp_20261218_badgformer_codex_repair_R0_R3.md`：codex_repair 缓存后的 R0–R3 重训记录
 
