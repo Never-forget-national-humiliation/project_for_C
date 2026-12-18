@@ -13,6 +13,41 @@
 
 ---
 
+## 2026-12-18-23:24 · codex_repair 修复缓存首次正式重训（主配置）；新增 R0–R3 自动重训队列
+
+- **提交**：本轮提交（见 `git log`，标题即 `2026-12-18-23:24`）
+- **触发**：按 `docs/codex_repair.md` 在 AutoDL（RTX 4090）上执行：修复版 smoke test → `--force-cache` 重建完整窗口缓存 → 去掉 `--debug` 的正式训练；同时登记修复缓存下的 R0–R3 重训队列（旧结果基于 185 窗截断缓存，全部作废）。
+
+### 改动
+
+| 文件 | 改动 |
+|---|---|
+| `code/experiments/queue_badgformer_codex_repair_R0_R3.sh` | **新增**。等待主训练 PID 退出后，自动按旧登记配置重训 R0–R3（60 epoch / batch 16 / seed 2024 / `--val-subjects 1` / `--band-fusion mean`），产物写到 `results/SEED_LOSO/BADGFormer-R{0,1,2,3}-codex_repair_seed2024/` |
+| `docs/evidence/exp_20261218_badgformer_codex_repair_main.md` | **新增**。本轮正式训练实验记录（入库） |
+| `logs/exp_20261218_badgformer_codex_repair_main.md` | 本地实验记录（`logs/` 被 gitignore，不入库） |
+| — | 未改模型代码；使用 `codex_repair` @ `363ba51` |
+
+### 运行结果
+
+- 修复版 smoke test：`MODEL_REPAIR_SMOKE_OK device=cuda`
+- 缓存重建：`/root/autodl-tmp/SEED/cache/seed_de_1s_padded.npz`，`X=(675, 265, 62, 5)`，`lengths` 185..265（旧 185 截断版保留 81.8% 窗口）
+- 正式训练（15 折 source-only LOSO，session 1，225 trials）：**acc 0.5022 ± 0.1231，macro-F1 0.4015 ± 0.1511**，参数 394,340（0.39M），15.78 分钟
+- 产物：`results/SEED_LOSO/BADGFormer-codex_repair_seed2024/`（`metrics.json` / `predictions.npy` / `labels.npy` / `features.npy` / `band_gates.npy` / `adjacency.npy`）
+- 可复现命令见 `docs/evidence/exp_20261218_badgformer_codex_repair_main.md`
+
+### 未验证 / 风险
+
+- 单 seed（2024）、无被试级配对检验；不能与旧（185 窗截断）结果直接比较。
+- 本次是 `train_loso.py` 默认主配置（`--band-fusion gate`、`--graph-topk 0` 稠密图、无辅助损失），不是 R0–R3 消融中的任何一档。
+- `problems.md` 的核心问题（P2/P4/P6/P9/P12）仍未解决。
+- R0–R3 重训队列已启动（23:23:30 开始 R0），截至提交时尚未跑完；其记录将在跑完后另提交。
+
+### 回滚
+
+回滚本次提交即可（仅新增脚本与记录文档，未改既有代码/结果）。
+
+---
+
 ## 2026-12-9-22:05 · 数据审计脚本 + 线性基线脚本；撤回"线性探针碾压深度模型"的错误结论
 
 - **提交**：本轮提交（见 `git log`，标题即 `2026-12-9-22:05`）
