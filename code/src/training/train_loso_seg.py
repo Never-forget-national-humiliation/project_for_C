@@ -113,8 +113,9 @@ def main():
     device = torch.device(args.device)
 
     cache = args.cache or os.path.join(args.data_root, "SEED", "cache", "seed_de_1s_padded.npz")
-    build_cache(os.path.join(args.data_root, "SEED", "Preprocessed_EEG"),
-                cache, force=args.force_cache)
+    if not os.path.exists(cache) or args.force_cache:
+        build_cache(os.path.join(args.data_root, "SEED", "Preprocessed_EEG"),
+                    cache, force=args.force_cache)
     sessions = [int(s) for s in args.sessions.split(",") if s.strip()]
     base = SEEDTrials(cache, sessions=sessions)
     print("[提示] train_loso_seg.py 为历史复现入口，主实验请使用 train_loso.py。")

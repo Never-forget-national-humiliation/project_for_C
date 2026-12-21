@@ -8,7 +8,7 @@
 #
 # 说明：主环境（torch 2.1），不要用 eeg_libeer
 # ============================================================
-set -eu
+set -euo pipefail
 
 if ! command -v python >/dev/null 2>&1 && [ -x /root/miniconda3/bin/python ]; then
     export PATH="/root/miniconda3/bin:$PATH"
@@ -17,11 +17,18 @@ fi
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 DATA_ROOT="${DATA_ROOT:-/root/autodl-tmp}"
 SEED="${SEED:-2024}"
-EPOCHS="${EPOCHS:-30}"
+EPOCHS="${EPOCHS:-60}"
 BATCH="${BATCH:-16}"
 OUT="${OUT:-$ROOT/results/SEED_LOSO/BADGFormer_seed${SEED}}"
 LOG_DIR="$ROOT/logs/badgformer"
-mkdir -p "$LOG_DIR" "$OUT"
+mkdir -p "$LOG_DIR"
+smoke=0
+for item in "$@"; do
+    if [[ "$item" == "--debug" ]]; then
+        smoke=1
+        OUT="$ROOT/results/_smoke/custom-$(date +%Y%m%d%H%M%S)"
+    fi
+done
 
 cd "$ROOT"
 
@@ -33,6 +40,7 @@ if [ "${FORCE_CACHE:-0}" = "1" ]; then
 fi
 
 PYTHONPATH="$ROOT/code" python -u -m src.training.train_loso \
+    --view full \
     --data-root "$DATA_ROOT" \
     --out "$OUT" \
     --epochs "$EPOCHS" \
@@ -57,3 +65,6 @@ echo ""
 echo "日志: $LOG_FILE"
 echo "结果: $OUT"
 
+if [[ "$smoke" == 0 ]]; then
+    python scripts/archive_experiment.py publish "$OUT"
+fi

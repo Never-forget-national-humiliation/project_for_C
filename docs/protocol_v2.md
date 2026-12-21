@@ -1,5 +1,7 @@
 # BADG-Former Protocol v2
 
+> 当前 codex_repair 正式实验以 [v3 冻结协议](experiment_protocols.md) 为准。以下为历史协议。
+
 ## 主协议
 
 - 数据集使用 SEED 的 62 通道、五频段 DE 表示。

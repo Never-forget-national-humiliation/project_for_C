@@ -29,6 +29,7 @@ class BADGFormer(nn.Module):
         prior_path: str | None = None,
         use_graph: bool = True,
         band_fusion: str = "gate",
+        graph_mode: str = "full",
     ):
         super().__init__()
         self.n_bands = n_bands
@@ -36,11 +37,13 @@ class BADGFormer(nn.Module):
         self.graph_stride = graph_stride
         self.graphs = None
         if use_graph:
-            self.graphs = TriFactorGraph(
-                n_channels=n_channels, n_bands=n_bands, d_node=d_node,
-                topk=topk, fc_topk=fc_topk, graph_topk=graph_topk,
-                graph_stride=graph_stride, prior_path=prior_path,
-            )
+            # Keep common layers identically initialized across graph ablations.
+            with torch.random.fork_rng(devices=[]):
+                self.graphs = TriFactorGraph(
+                    n_channels=n_channels, n_bands=n_bands, d_node=d_node,
+                    topk=topk, fc_topk=fc_topk, graph_topk=graph_topk,
+                    graph_stride=graph_stride, prior_path=prior_path, mode=graph_mode,
+                )
         self.gcn_layers = gcn_layers
         self.gcn_hidden = gcn_hidden
         self.gcns = nn.ModuleList()

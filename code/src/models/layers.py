@@ -75,6 +75,8 @@ class BandFusion(nn.Module):
             raise ValueError("band fusion mode must be 'gate' or 'mean'")
         self.mode = mode
         self.score = nn.Linear(d_model, 1)
+        if mode == "mean":
+            self.score.requires_grad_(False)
 
     def forward(self, z: torch.Tensor):
         # z: (B,F,d)

@@ -1,7 +1,17 @@
 # BADG-Former：频段自适应动态图 Transformer 的 EEG 情绪识别
 
-> CCF-C 会议投稿项目 · 目标 **2027 年 7 月前录用**
-> 研究方案见 [papers/plan.md](papers/plan.md) | 最近更新：2026-10-26
+## 当前实验入口 · codex_repair
+
+[AutoDL 与 DeepSeek 执行单](docs/autodl_v3.md) · [冻结协议和 B0–B7 对照表](docs/experiment_protocols.md) · [旧统计更正](docs/evidence/historical_recheck_v3.json)
+
+**正式实验必须保存所有外层预测、每折评估用的模型权重和逐轮日志。** 新入口逐项验收后发布到 [GitHub Releases](https://github.com/Never-forget-national-humiliation/project_for_C/releases)，下载复核后写入回执。仅有汇总、冒烟结果或本地暂存均不可当作完成。原始 EEG 和特征缓存不上传。
+
+先用下面两条命令预览。真实训练只在 AutoDL 执行。旧文档和旧脚本用于追溯，实验流程以 v3 为准。
+
+### 预览命令
+
+    bash code/experiments/run_stage1.sh
+    bash code/experiments/run_stage2.sh --seeds all
 
 ---
 

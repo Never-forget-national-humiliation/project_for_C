@@ -3,8 +3,8 @@
 # 仓库最初的脚本是在 Windows 上写的，曾导致 R0–R3 队列在训练成功后
 # 仍被判定为失败，见 CHANGELOG 2026-12-9-10:52。
 *.sh   text eol=lf
-*.py   text eol=lf
-*.md   text eol=lf
-*.json text eol=lf
+*.py   text=auto eol=lf
+*.md   text=auto eol=lf
+*.json text=auto eol=lf
 *.yml  text eol=lf
 *.yaml text eol=lf

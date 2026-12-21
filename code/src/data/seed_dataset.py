@@ -9,6 +9,7 @@ SEED 数据集读取与 DE 特征提取。
     y: (N_trials,) int64                 # 0/1/2
     subject: (N_trials,) int64           # 1..15
     files: (N_trials,) str               # 来源文件名
+    trial, session: (N_trials,) int64     # 试次和场次，均从 1 开始
 
 设计要点：
 - 1 秒窗、1 秒步长（SEED 原始 trial 的窗口数通常约为 185--265）
@@ -20,6 +21,8 @@ from __future__ import annotations
 
 import os
 import glob
+import re
+import tempfile
 import warnings
 import numpy as np
 import scipy.io as sio
@@ -61,18 +64,26 @@ def _zscore_per_trial(x: np.ndarray) -> np.ndarray:
     return (x - mu) / sd
 
 
+def trial_number(name):
+    match = re.search(r"(\d+)$", name)
+    if not match:
+        raise ValueError(f"Missing trial number in {name}")
+    return int(match.group(1))
+
+
 def build_cache(eeg_dir: str, cache_path: str, force: bool = False) -> str:
     """从 .mat 构建缓存；已存在则直接返回。"""
     if os.path.exists(cache_path) and not force:
         try:
-            with np.load(cache_path, allow_pickle=True) as existing:
-                complete = "lengths" in existing.files and "files" in existing.files
+            with np.load(cache_path, allow_pickle=False) as existing:
+                required = {"lengths", "files", "trial", "session", "cache_version"}
+                complete = required <= set(existing.files) and existing["cache_version"].tolist() == [3]
         except Exception:
             complete = False
         if complete:
             print(f"[缓存] 已存在，跳过: {cache_path}")
             return cache_path
-        print(f"[缓存] 旧格式缺少 lengths，自动重建: {cache_path}")
+        raise ValueError("旧缓存或文件不完整。请使用新的 v3 路径，或显式指定 force 重建")
 
     label_mat = sio.loadmat(os.path.join(eeg_dir, "label.mat"))
     labels = label_mat["label"].ravel().astype(int)
@@ -87,14 +98,16 @@ def build_cache(eeg_dir: str, cache_path: str, force: bool = False) -> str:
         raise FileNotFoundError(f"未在 {eeg_dir} 找到 SEED .mat 数据文件")
     print(f"[缓存] 找到 {len(files)} 个数据文件")
 
-    X, Y, S, FN = [], [], [], []
+    X, Y, S, FN, IDs = [], [], [], [], []
     for fi, path in enumerate(files, 1):
         fname = os.path.basename(path)
         subj = int(fname.split("_")[0])
         m = sio.loadmat(path, squeeze_me=True, struct_as_record=False)
         keys = [k for k in m if not k.startswith("__")]
         # 按 trial 数字排序，保证与 label.mat 的 15 个标签一一对应
-        keys.sort(key=lambda k: int("".join(ch for ch in k if ch.isdigit()) or 0))
+        keys.sort(key=trial_number)
+        if list(map(trial_number, keys)) != list(range(1, 16)):
+            raise ValueError(f"{fname} trial IDs must be exactly 1..15")
         if len(keys) != len(trial_labels):
             raise ValueError(
                 f"{fname} 有 {len(keys)} 个 trial，但 label.mat 有 {len(trial_labels)} 个标签"
@@ -110,6 +123,7 @@ def build_cache(eeg_dir: str, cache_path: str, force: bool = False) -> str:
             Y.append(trial_labels[ti])
             S.append(subj)
             FN.append(fname)
+            IDs.append(trial_number(k))
         if fi % 5 == 0 or fi == len(files):
             print(f"  处理进度 {fi}/{len(files)}")
 
@@ -135,10 +149,17 @@ def build_cache(eeg_dir: str, cache_path: str, force: bool = False) -> str:
         [_FILE_TO_SESSION.get(os.path.basename(str(f)), 0) for f in file_arr],
         dtype=np.int64,
     )
-    np.savez_compressed(
-        cache_path, X=X, lengths=lengths, y=y, subject=subject,
-        files=file_arr, session=session, cache_version=np.asarray([2], dtype=np.int64),
-    )
+    with tempfile.NamedTemporaryFile(dir=cache_dir or ".", suffix=".npz", delete=False) as tmp:
+        tmp_path = tmp.name
+    try:
+        np.savez_compressed(
+            tmp_path, X=X, lengths=lengths, y=y, subject=subject, files=file_arr,
+            session=session, trial=np.asarray(IDs, dtype=np.int64), cache_version=[3],
+        )
+        os.replace(tmp_path, cache_path)
+    finally:
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
     print(f"[缓存] 已保存: {cache_path}  X={X.shape}")
     return cache_path
 
@@ -165,7 +186,7 @@ class SEEDTrials:
     """按 trial 返回右侧填充的特征、标签和有效时间 mask。"""
 
     def __init__(self, cache_path: str, subjects=None, sessions=None):
-        d = np.load(cache_path, allow_pickle=True)
+        d = np.load(cache_path, allow_pickle=False)
         X, y, subj = d["X"], d["y"], d["subject"]
         if X.ndim != 4:
             raise ValueError(f"缓存 X 应为四维 (N,T,C,F)，实际为 {X.shape}")
@@ -206,6 +227,10 @@ class SEEDTrials:
         self.y = np.asarray(y[mask], dtype=np.int64)
         self.subject = np.asarray(subj[mask], dtype=np.int64)
         self.session = np.asarray(sess[mask], dtype=np.int64)
+        self.files = files[mask]
+        self.trial = d["trial"][mask] if "trial" in d.files else None
+        d.close()
+        self.raw_lengths = selected_lengths.copy()
         self.lengths = selected_lengths
         self.window_mask = (
             np.arange(self.X.shape[1])[None, :] < self.lengths[:, None]

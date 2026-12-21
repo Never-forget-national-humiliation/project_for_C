@@ -1,42 +1,25 @@
-# -*- coding: utf-8 -*-
-"""
-BADG-Former · SEED 跨被试 LOSO 训练入口。
-
-用法（服务器）：
-    cd /root/autodl-tmp/project_for_C
-    PYTHONPATH=code python -m src.training.train_loso \
-        --cache $DATA_ROOT/SEED/cache/seed_de_1s_padded.npz \
-        --out results/SEED_LOSO/BADGFormer_seed2024 \
-        --epochs 30 --batch-size 16 --seed 2024
-
-产物（论文出图必需）：
-    metrics.json     逐被试 acc / F1、混淆矩阵、每类 F1、参数量
-    predictions.npy  测试集预测
-    labels.npy       测试集真值
-    features.npy     融合层特征
-    band_gates.npy   逐频段门控权重
-    adjacency.npy    平均学习邻接 (F, C, C)
-"""
+"""SEED v3 trial-level LOSO. See docs/experiment_protocols.md."""
 from __future__ import annotations
 
 import argparse
 import json
 import os
 import sys
-import time
+import random
+from pathlib import Path
+from contextlib import redirect_stdout, redirect_stderr
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from src.data.seed_protocol import CACHE_NAME, SUBJECTS, audit, plan, prepare_view, sha256
+from src.training.controls import (VARIANTS, LINEAR, WINDOW, Windows, fit_linear, linear_scores,
+                                   network, optimizer)
+from src.training.evidence import (ROOT, dump, make_rows, metadata, now, scores, summary, verify)
 
 import numpy as np
 import torch
 import torch.nn as nn
-from sklearn.metrics import accuracy_score, f1_score, confusion_matrix
 from torch.utils.data import DataLoader, Dataset
 
-# 注意：项目目录名 code 与 Python 标准库 code 冲突，
-# 因此把 code/ 作为导入根，用 src.xxx 而不是 code.src.xxx。
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")))
-
 from src.data.seed_dataset import build_cache, SEEDTrials  # noqa: E402
-from src.models.badgformer import BADGFormer  # noqa: E402
 from src.losses.objectives import (  # noqa: E402
     SupConLoss, PrototypeLoss, graph_sparsity_penalty, graph_temporal_smoothness,
 )
@@ -49,7 +32,7 @@ class TrialDataset(Dataset):
                  train: bool = False, repeat: int = 1):
         self.base = base
         # repeat>1：同一 trial 重复多次，每次随机裁剪不同片段，
-        # 把"210 个 trial"放大成"210*repeat 个训练样本"（对抗过拟合）
+        # 每折只重复当前训练集合中的 trial
         self.indices = np.repeat(np.asarray(indices), max(1, repeat))
         self.crop_ratio = crop_ratio
         self.train = train
@@ -74,36 +57,14 @@ class TrialDataset(Dataset):
         return torch.from_numpy(x), y, torch.from_numpy(mask)
 
 
-def evaluate(model, loader, device, num_classes):
-    model.eval()
-    preds, labels, feats, gates = [], [], [], []
-    with torch.no_grad():
-        for x, y, time_mask in loader:
-            x = x.to(device)
-            time_mask = time_mask.to(device=device, dtype=torch.bool)
-            logits, aux = model(x, time_mask=time_mask, return_aux=True)
-            preds.append(logits.argmax(1).cpu().numpy())
-            labels.append(np.asarray(y))
-            feats.append(aux["features"].cpu().numpy())
-            gates.append(aux["band_gates"].cpu().numpy())
-    preds = np.concatenate(preds)
-    labels = np.concatenate(labels)
-    feats = np.concatenate(feats)
-    gates = np.concatenate(gates)
-    acc = accuracy_score(labels, preds)
-    mf1 = f1_score(labels, preds, average="macro", zero_division=0)
-    cm = confusion_matrix(labels, preds, labels=list(range(num_classes)))
-    return acc, mf1, cm, preds, labels, feats, gates
-
-
-def main():
+def options(argv=None):
     p = argparse.ArgumentParser()
     p.add_argument("--data-root", default=os.environ.get("DATA_ROOT", "/root/autodl-tmp"))
     p.add_argument("--cache", default=None)
     p.add_argument("--force-cache", action="store_true",
                    help="从原始 .mat 重建缓存，保留每个 trial 的全部窗口")
-    p.add_argument("--out", default="results/SEED_LOSO/BADGFormer")
-    p.add_argument("--epochs", type=int, default=30)
+    p.add_argument("--out", required=True)
+    p.add_argument("--epochs", type=int, default=60)
     p.add_argument("--batch-size", type=int, default=16)
     p.add_argument("--lr", type=float, default=1e-3)
     p.add_argument("--weight-decay", type=float, default=1e-4)
@@ -144,8 +105,43 @@ def main():
     p.add_argument("--select-metric", choices=["macro_f1", "acc"], default="macro_f1",
                    help="内部验证选模型用的指标")
     p.add_argument("--debug", action="store_true")
-    args = p.parse_args()
-
+    p.add_argument("--variant", choices=["Custom", *LINEAR, *VARIANTS, *WINDOW], default="Custom")
+    p.add_argument("--fixed-length", type=int, default=180)
+    p.add_argument("--view", choices=["full", "fixed", "noise"], default="fixed")
+    p.add_argument("--joint", action="store_true", help="joint subject + stimulus holdout")
+    p.add_argument("--libeer", default=os.getenv("LIBEER_ROOT", str(ROOT / "code/baselines/LibEER/LibEER")))
+    p.add_argument("--num-workers", type=int, default=0)
+    p.add_argument("--temporal-scale", choices=["edge", "row"], default="edge")
+    args = p.parse_args(argv)
+    args.sessions = [int(z) for z in args.sessions.split(",")]
+    args.subjects = [int(s) for s in args.subjects.split(",")] if args.subjects else list(SUBJECTS)
+    if args.debug:
+        args.subjects = args.subjects[:2]
+        args.epochs = 1
+        if "_smoke" not in Path(args.out).parts:
+            p.error("Debug output must be under results/_smoke/")
+    elif (args.subjects != list(SUBJECTS) or args.val_subjects != 1 or
+          args.select_metric != "macro_f1" or "_smoke" in Path(args.out).parts):
+        p.error("Formal runs require all 15 subjects, one source validation subject and macro_f1")
+    args.graph_mode = "none" if args.no_graph else "full"
+    if args.variant in VARIANTS:
+        mode, args.band_fusion, args.graph_topk = VARIANTS[args.variant]
+        args.no_graph = mode == "none"
+        args.graph_mode = mode
+    if args.variant != "Custom" and (args.crop_ratio != 1 or args.repeat != 1 or
+            args.lambda_supcon or args.lambda_proto or args.lambda_sparse or
+            (args.lambda_temporal and args.variant != "R3")):
+        p.error("Invalid augmentation or regularizer for named control")
+    if args.variant == "R3" and args.lambda_temporal <= 0:
+        p.error("R3 requires a positive --lambda-temporal")
+    if args.variant == "Duration" and args.view != "full":
+        p.error("Duration requires --view full")
+    if args.num_classes != 3 or min(args.graph_topk, args.fc_topk, args.num_workers) < 0:
+        p.error("Invalid class count, top-k or worker count")
+    if args.variant in LINEAR:
+        args.epochs = 1
+    if min(args.lambda_supcon, args.lambda_proto, args.lambda_sparse, args.lambda_temporal) < 0:
+        p.error("Loss weights cannot be negative")
     if args.graph_stride < 1:
         p.error("--graph-stride 必须为正整数")
     if args.epochs < 1 or args.batch_size < 1 or args.repeat < 1:
@@ -158,217 +154,244 @@ def main():
         p.error("--no-graph 不能同时启用图稀疏或图时序正则")
 
     if args.graph_topk > 0 and args.lambda_sparse > 0 and args.sparse_mode == "topk_tail":
-        print("[警告] 硬 top-k 与 topk_tail 同时开启：top-k 之外的质量恒为 0，"
+        p.error(" 硬 top-k 与 topk_tail 同时开启：top-k 之外的质量恒为 0，"
               "该惩罚没有梯度。如需在硬 top-k 内继续锐化，请用 --sparse-mode entropy。")
 
-    torch.manual_seed(args.seed)
-    np.random.seed(args.seed)
-    device = torch.device(args.device)
+    return args
 
-    cache = args.cache or os.path.join(args.data_root, "SEED", "cache", "seed_de_1s_padded.npz")
-    build_cache(os.path.join(args.data_root, "SEED", "Preprocessed_EEG"),
-                cache, force=args.force_cache)
-    sessions = [int(s) for s in args.sessions.split(",") if s.strip()]
-    base = SEEDTrials(cache, sessions=sessions)
-    if len(base) == 0:
-        raise ValueError(f"sessions={sessions} 筛选后没有 trial")
-    print(f"[数据] 使用 session {sessions}")
 
-    subjects = sorted(np.unique(base.subject).tolist())
-    if args.subjects:
-        subjects = [int(s) for s in args.subjects.split(",")]
-        missing = sorted(set(subjects) - set(np.unique(base.subject).tolist()))
-        if missing:
-            raise ValueError(f"指定被试不存在于当前缓存: {missing}")
-    if args.debug:
-        subjects = subjects[:2]
-        args.epochs = 1
+def loader(args, base, idx, seed, training=False):
+    data = (Windows(base, idx) if args.variant in WINDOW else
+            TrialDataset(base, idx, args.crop_ratio, training, args.repeat if training else 1))
+    return DataLoader(data, batch_size=args.batch_size, shuffle=training, num_workers=args.num_workers,
+                      generator=torch.Generator().manual_seed(seed))
 
-    print(f"[数据] {len(base)} trials, 被试 {subjects}, 特征 {base.X.shape[1:]}, "
-          f"有效窗口 {int(base.lengths.min())}..{int(base.lengths.max())}")
 
-    os.makedirs(args.out, exist_ok=True)
-    per_subject = {}
-    all_preds, all_labels, all_feats, all_gates = [], [], [], []
-    adj_sum = None
-    adj_count = None
-    t0 = time.time()
+def log_epoch(out, fold, epoch, **info):
+    event = dict(fold=fold, epoch=epoch, time_bjt=now(), **info)
+    line = json.dumps(event, allow_nan=False)
+    with (out / "epochs.jsonl").open("a", encoding="utf-8") as f:
+        f.write(line + "\n")
+    print(line, flush=True)
 
-    for fold, test_subj in enumerate(subjects, 1):
-        train_all = np.where(base.subject != test_subj)[0]
-        test_idx = np.where(base.subject == test_subj)[0]
 
-        # ---- 内层验证：只从源被试里划，目标被试绝不参与（protocol_v2）----
-        val_idx = np.array([], dtype=int)
-        val_subj = None
-        src_subjects = sorted(np.unique(base.subject[train_all]).tolist())
-        if args.val_subjects > 0 and len(src_subjects) > 1:
-            k_val = min(args.val_subjects, len(src_subjects) - 1)
-            # 确定性轮换：第 fold 折留出 src_subjects[(fold-1) % n] 起的 k_val 个
-            start = (fold - 1) % len(src_subjects)
-            val_subj = [src_subjects[(start + i) % len(src_subjects)] for i in range(k_val)]
-            val_idx = np.where(np.isin(base.subject, val_subj))[0]
-            train_idx = np.setdiff1d(train_all, val_idx)
-        else:
-            train_idx = train_all
+@torch.no_grad()
+def predict(model, batches, args, details=False):
+    model.eval()
+    values, features, gates = [], [], []
+    graphs, counts, entropies, degrees = [], [], [], []
+    for x, _, mask in batches:
+        logits, aux = model(x.to(args.device), time_mask=mask.to(args.device), return_aux=True)
+        if not torch.isfinite(logits).all():
+            raise ValueError("Nonfinite model scores")
+        values.append(logits.cpu().numpy())
+        if details and aux:
+            features.append(aux["features"].cpu().numpy())
+            gates.append(aux["band_gates"].cpu().numpy())
+            if not args.no_graph and args.graph_mode in {"full", "learned"}:
+                a = [x[m] for x, m in zip(aux["a_learn"], aux["graph_masks"])]
+                graphs.append(torch.stack([x.sum(0) for x in a]).cpu().numpy())
+                counts.append(len(a[0]))
+                entropies.append([float(-(x * x.clamp_min(1e-20).log()).sum(-1).mean()) for x in a])
+                degrees.append([float((x > 0).float().sum(-1).mean()) for x in a])
+    values = np.concatenate(values)
+    extra = {}
+    if features:
+        extra.update(features=np.concatenate(features), band_gates=np.concatenate(gates))
+    if counts:
+        extra.update(graph_sum=np.sum(graphs, axis=0), graph_count=sum(counts),
+                     entropy=np.average(entropies, weights=counts, axis=0).tolist(),
+                     degree=np.average(degrees, weights=counts, axis=0).tolist())
+    if args.variant in WINDOW:
+        lengths = batches.dataset.lengths
+        extra["windows"] = values
+        values = np.stack([x.mean(0) for x in np.split(values, np.cumsum(lengths)[:-1])])
+    return values, extra
 
-        train_loader = DataLoader(
-            TrialDataset(base, train_idx, crop_ratio=args.crop_ratio, train=True,
-                         repeat=args.repeat),
-            batch_size=args.batch_size, shuffle=True, num_workers=2, drop_last=False)
-        test_loader = DataLoader(TrialDataset(base, test_idx), batch_size=args.batch_size,
-                                 shuffle=False, num_workers=2)
-        val_loader = None
-        if len(val_idx) > 0:
-            val_loader = DataLoader(TrialDataset(base, val_idx), batch_size=args.batch_size,
-                                    shuffle=False, num_workers=2)
-            print(f"[折 {fold}] 测试 {test_subj} | 内部验证(源) {val_subj} "
-                  f"| 训练 {len(train_idx)} / 验证 {len(val_idx)} trials")
 
-        model = BADGFormer(
-            n_channels=base.X.shape[2], n_bands=base.X.shape[3],
-            num_classes=args.num_classes, d_model=args.d_model,
-            gcn_hidden=args.gcn_hidden, t_layers=args.t_layers,
-            graph_stride=args.graph_stride, dropout=args.dropout,
-            fc_topk=args.fc_topk, graph_topk=args.graph_topk,
-            use_graph=not args.no_graph, band_fusion=args.band_fusion,
-        ).to(device)
-        opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
-        ce = nn.CrossEntropyLoss(label_smoothing=args.label_smoothing)
-        supcon = SupConLoss().to(device)
-        proto = PrototypeLoss(args.num_classes, args.d_model).to(device)
+def grad_norm(term, params):
+    grads = torch.autograd.grad(term, params, retain_graph=True, allow_unused=True)
+    return torch.stack([g.detach().square().sum() for g in grads if g is not None]).sum().sqrt()
 
-        best = {"score": -1.0, "ep": 0, "state": None, "val_f1": None}
 
-        for ep in range(1, args.epochs + 1):
-            model.train()
-            total, nb = 0.0, 0
-            for x, y, time_mask in train_loader:
-                x = x.to(device)
-                y = y.to(device).long()
-                time_mask = time_mask.to(device=device, dtype=torch.bool)
-                logits, aux = model(x, time_mask=time_mask, return_aux=True)
-                loss = ce(logits, y)
-                if args.lambda_supcon > 0:
-                    loss = loss + args.lambda_supcon * supcon(
-                        torch.nn.functional.normalize(aux["features"], dim=-1), y)
-                if args.lambda_proto > 0:
-                    proto.update(aux["features"], y)
-                    loss = loss + args.lambda_proto * proto(aux["features"], y)
-                if args.lambda_sparse > 0:
-                    # 注意：ℓ2,1 在 logits 或概率上都推向均匀，不是稀疏正则。
-                    # 默认改用 top-k 尾部质量（见 objectives.graph_sparsity_penalty）。
-                    pen = graph_sparsity_penalty(
-                        args.sparse_mode, aux.get("a_logits"), aux.get("a_learn"),
-                        k=args.sparse_k, masks=aux.get("graph_masks"))
-                    if pen is not None:
-                        loss = loss + args.lambda_sparse * pen
-                if args.lambda_temporal > 0:
-                    loss = loss + args.lambda_temporal * sum(
-                        graph_temporal_smoothness(a, m)
-                        for a, m in zip(aux["a_learn"], aux["graph_masks"])
-                    ) / len(aux["a_learn"])
-                opt.zero_grad()
-                loss.backward()
-                torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
-                opt.step()
-                total += loss.item(); nb += 1
-            if args.debug or ep % 5 == 0 or ep == args.epochs:
-                print(f"  [折 {fold}] subj {test_subj} ep {ep}/{args.epochs} loss {total/max(nb,1):.4f}")
-            # 内部验证选 epoch：只用源被试，测试被试不进这一步
-            if val_loader is not None:
-                v_acc, v_f1, *_ = evaluate(model, val_loader, device, args.num_classes)
-                score = v_f1 if args.select_metric == "macro_f1" else v_acc
-                if score > best["score"]:
-                    best.update(score=float(score), ep=ep, val_f1=float(v_f1),
-                                state={k: v.detach().cpu().clone()
-                                       for k, v in model.state_dict().items()})
-                if args.debug or ep % 5 == 0 or ep == args.epochs:
-                    print(f"      [验证] acc {v_acc:.4f} f1 {v_f1:.4f} "
-                          f"| best ep {best['ep']} f1 {best['val_f1']:.4f}")
+def fit_neural(args, base, train, val, seed, fold, out, path):
+    model = network(args, base).to(args.device)
+    opt = optimizer(args, model)
+    batches = loader(args, base, train, seed, True)
+    validation = loader(args, base, val, seed) if len(val) else None
+    ce = nn.CrossEntropyLoss(label_smoothing=args.label_smoothing)
+    supcon = SupConLoss().to(args.device)
+    proto = PrototypeLoss(3, args.d_model).to(args.device)
+    best, epoch = -1., 0
+    for ep in range(1, args.epochs+1):
+        model.train()
+        losses, diagnostics = [], {}
+        for step, (x, y, mask) in enumerate(batches):
+            x, y, mask = x.to(args.device), y.to(args.device).long(), mask.to(args.device)
+            opt.zero_grad()
+            logits, aux = model(x, time_mask=mask, return_aux=True)
+            reg = 0.
+            if args.variant in WINDOW:
+                y, reg = model.regularize(y)
+            cls = ce(logits, y)
+            loss = cls + reg
+            if args.lambda_supcon:
+                loss = loss + args.lambda_supcon * supcon(nn.functional.normalize(aux["features"], dim=-1), y)
+            if args.lambda_proto:
+                proto.update(aux["features"], y)
+                loss = loss + args.lambda_proto * proto(aux["features"], y)
+            if args.lambda_sparse:
+                loss = loss + args.lambda_sparse * graph_sparsity_penalty(
+                    args.sparse_mode, aux["a_logits"], aux["a_learn"], k=args.sparse_k,
+                    masks=aux["graph_masks"])
+            if args.lambda_temporal or args.variant == "R2":
+                raw = torch.stack([graph_temporal_smoothness(a, m)
+                                   for a, m in zip(aux["a_learn"], aux["graph_masks"])]).mean()
+                factor = x.shape[2] if args.temporal_scale == "row" else 1
+                weighted = args.lambda_temporal * factor * raw
+                if step == 0:
+                    params = list(model.graphs.parameters())
+                    diagnostics.update(ce=float(cls.detach()), raw_temporal=float(raw.detach()),
+                                       weighted_temporal=float(weighted.detach()),
+                                       ce_graph_grad=float(grad_norm(cls, params)),
+                                       temporal_graph_grad=float(grad_norm(weighted, params)))
+                loss = loss + weighted
+            if not torch.isfinite(loss):
+                raise FloatingPointError(f"Nonfinite loss: {fold}/{ep}")
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 5., error_if_nonfinite=True)
+            opt.step()
+            losses.append(float(loss.detach()))
+        val_metrics = None
+        score = ep
+        if validation is not None:
+            val_scores, _ = predict(model, validation, args)
+            val_metrics = scores(base.y[val], val_scores.argmax(1))
+            score = val_metrics[args.select_metric]
+        if score > best:
+            best, epoch = score, ep
+            # Keep best state in memory. Write one checkpoint per fold.
+            state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+        log_epoch(out, fold, ep, loss=float(np.mean(losses)), val=val_metrics,
+                  best_epoch=epoch, first_batch=diagnostics)
+    torch.save(state, path)
+    # This process just wrote this local state. Older CPU-only smoke environments
+    # predate weights_only. Never open downloaded checkpoints here.
+    import inspect
+    kwargs = {"weights_only": True} if "weights_only" in inspect.signature(torch.load).parameters else {}
+    model.load_state_dict(torch.load(path, map_location="cpu", **kwargs), strict=True)
+    return model, epoch
 
-        if best["state"] is not None:
-            model.load_state_dict(best["state"])
-            print(f"[折 {fold}] 载入内部验证最优 epoch {best['ep']} "
-                  f"({args.select_metric}={best['score']:.4f})")
 
-        acc, mf1, cm, preds, labels, feats, gates = evaluate(
-            model, test_loader, device, args.num_classes)
+def run_fold(args, base, indices, split, fold, out):
+    seed = args.seed + split["subject"] * 10 + int(fold[-1])
+    random.seed(seed)
+    torch.manual_seed(seed)
+    np.random.seed(seed)
+    train, val, test = (np.array([indices[uid] for uid in split[role]], dtype=int)
+                        for role in ("train", "val", "test"))
+    record, extra = dict(seed=seed, val_subjects=split["val_subjects"]), {}
+    if args.variant in LINEAR:
+        path = out / "weights" / (fold + ".npz")
+        state = fit_linear(base, train, args.variant, seed)
+        np.savez(path, **state)
+        with np.load(path, allow_pickle=False) as loaded:
+            predictions = linear_scores(loaded, base, test)
+        epoch = 1
+        log_epoch(out, fold, 1, solver=args.variant, selection="fixed",
+                  iterations=state.get("n_iter", np.array([])).tolist())
+        record["params"] = int(sum(x.size for x in state.values()))
+    else:
+        path = out / "weights" / (fold + ".pt")
+        model, epoch = fit_neural(args, base, train, val, seed, fold, out, path)
+        record["params"] = sum(p.numel() for p in model.parameters() if p.requires_grad)
+        predictions, extra = predict(model, loader(args, base, test, seed), args, details=True)
+        if "windows" in extra:
+            labels = np.repeat(base.y[test], base.lengths[test])
+            window_logits = extra.pop("windows")
+            np.savez_compressed(out / "windows" / (fold + ".npz"), logits=window_logits,
+                                labels=labels, ids=np.repeat(split["test"], base.lengths[test]))
+            record["window"] = scores(labels, window_logits.argmax(1))
+        if "band_gates" in extra:
+            g = extra["band_gates"]
+            record.update(gate_mean=g.mean(0).tolist(), gate_sd=g.std(0).tolist())
+        if "entropy" in extra:
+            record.update(graph_entropy=extra["entropy"], graph_degree=extra["degree"])
+        if hasattr(getattr(model, "graphs", None), "alpha"):
+            record["mixture"] = model.graphs.alpha.detach().softmax(0).cpu().tolist()
+    record.update(best_epoch=epoch, weight_sha256=sha256(path))
+    print(f"{fold} selected epoch={epoch} weights={record['weight_sha256']}", flush=True)
+    return make_rows(base, test, predictions, fold, args.variant), record, extra
 
-        # 训练集表现（判断欠拟合/过拟合）
-        sub_idx = train_idx[: min(160, len(train_idx))]
-        tr_loader = DataLoader(TrialDataset(base, sub_idx), batch_size=args.batch_size,
-                               shuffle=False, num_workers=0)
-        tr_acc, tr_f1, *_ = evaluate(model, tr_loader, device, args.num_classes)
 
-        per_subject[str(test_subj)] = {
-            "acc": round(float(acc), 4), "macro_f1": round(float(mf1), 4),
-            "train_acc": round(float(tr_acc), 4),
-            "val_subjects": val_subj,
-            "best_epoch": best["ep"] or None,
-            "val_f1_at_best": None if best["val_f1"] is None else round(best["val_f1"], 4),
-        }
-        print(f"[折 {fold}] 被试 {test_subj}: test acc {acc:.4f} | f1 {mf1:.4f} | train acc {tr_acc:.4f}")
+def execute(args, base, report, out):
+    splits = plan(args.sessions, args.subjects, args.joint, args.val_subjects)
+    run = metadata(args, report, splits)
+    dump(out / "run.json", run)
+    dump(out / "splits.json", splits)
+    print(json.dumps(run))
+    (out / "weights").mkdir()
+    if args.variant in WINDOW:
+        (out / "windows").mkdir()
+    rows, records, extras = [], {}, []
+    indices = {uid: i for i, uid in enumerate(base.ids)}
+    for fold, split in splits.items():
+        current, records[fold], extra = run_fold(args, base, indices, split, fold, out)
+        rows.extend(current)
+        extras.append(extra)
+    for key in ("features", "band_gates"):
+        if key in extras[0]:
+            np.save(out / (key + ".npy"), np.concatenate([x[key] for x in extras]))
+    if "graph_sum" in extras[0]:
+        np.save(out / "adjacency.npy", sum(x["graph_sum"] for x in extras) /
+                sum(x["graph_count"] for x in extras))
+    dump(out / "predictions.json", rows)
+    np.save(out / "predictions.npy", [r["prediction"] for r in rows])
+    np.save(out / "labels.npy", [r["label"] for r in rows])
+    metrics = dict(**run, **summary(rows), folds=records, model=args.variant, seed=args.seed,
+                   params=next(iter(records.values()))["params"], finished_bjt=now())
+    dump(out / "metrics.json", metrics)
+    print(f"trial ACC={metrics['mean_acc']} macro-F1={metrics['mean_f1']}")
 
-        all_preds.append(preds); all_labels.append(labels)
-        all_feats.append(feats); all_gates.append(gates)
 
-        if adj_sum is None:
-            adj_sum = np.zeros((base.X.shape[3], base.X.shape[2], base.X.shape[2]), dtype=np.float64)
-            adj_count = np.zeros(base.X.shape[3], dtype=np.float64)
-        model.eval()
-        with torch.no_grad():
-            for xb, _yb, xmask in test_loader:
-                xb = xb.to(device)
-                xmask = xmask.to(device=device, dtype=torch.bool)
-                _, aux = model(xb, time_mask=xmask, return_aux=True)
-                for bi, (a, amask) in enumerate(zip(aux["a_learn"], aux["graph_masks"])):
-                    valid = amask.bool()
-                    if bool(valid.any()):
-                        adj_sum[bi] += a[valid].sum(dim=0).cpu().numpy()
-                        adj_count[bi] += float(valid.sum().item())
+class Tee:
+    def __init__(self, screen, file):
+        self.screen, self.file = screen, file
 
-    accs = [v["acc"] for v in per_subject.values()]
-    f1s = [v["macro_f1"] for v in per_subject.values()]
-    preds = np.concatenate(all_preds); labels = np.concatenate(all_labels)
-    feats = np.concatenate(all_feats); gates = np.concatenate(all_gates)
-    cm = confusion_matrix(labels, preds, labels=list(range(args.num_classes)))
+    def write(self, text):
+        self.file.write(text)
+        return self.screen.write(text)
 
-    n_params = sum(p.numel() for p in model.parameters())
-    metrics = {
-        "model": "BADGFormer",
-        "dataset": "SEED",
-        "protocol": "loso",
-        "seed": args.seed,
-        "epochs": args.epochs,
-        "per_subject": per_subject,
-        "mean_acc": round(float(np.mean(accs)), 4),
-        "std_acc": round(float(np.std(accs, ddof=1)), 4) if len(accs) > 1 else None,
-        "mean_f1": round(float(np.mean(f1s)), 4),
-        "std_f1": round(float(np.std(f1s, ddof=1)), 4) if len(f1s) > 1 else None,
-        "confusion_matrix": cm.tolist(),
-        "per_class_f1": f1_score(labels, preds, average=None, zero_division=0).tolist(),
-        "params": int(n_params),
-        "train_time_min": round((time.time() - t0) / 60, 2),
-        "config": vars(args),
-    }
-    with open(os.path.join(args.out, "metrics.json"), "w", encoding="utf-8") as f:
-        json.dump(metrics, f, ensure_ascii=False, indent=2)
-    np.save(os.path.join(args.out, "predictions.npy"), preds)
-    np.save(os.path.join(args.out, "labels.npy"), labels)
-    np.save(os.path.join(args.out, "features.npy"), feats)
-    np.save(os.path.join(args.out, "band_gates.npy"), gates)
-    if adj_sum is not None:
-        denom = np.maximum(adj_count[:, None, None], 1.0)
-        np.save(os.path.join(args.out, "adjacency.npy"), (adj_sum / denom).astype(np.float32))
+    def flush(self):
+        self.screen.flush()
+        self.file.flush()
 
-    print(f"\n===== 完成 =====")
-    print(f"mean acc {metrics['mean_acc']} ± {metrics['std_acc']}")
-    print(f"mean f1  {metrics['mean_f1']} ± {metrics['std_f1']}")
-    print(f"参数 {n_params/1e6:.2f} M | 用时 {metrics['train_time_min']} 分钟")
-    print(f"产物: {args.out}")
+
+def main():
+    args = options()
+    root = Path(args.data_root) / "SEED"
+    cache = args.cache or str(root / "cache" / CACHE_NAME)
+    raw = os.getenv("SEED_EEG_DIR", str(root / "Preprocessed_EEG"))
+    build_cache(raw, cache, force=args.force_cache)
+    report = audit(cache, raw)
+    base = prepare_view(SEEDTrials(cache, sessions=args.sessions), args.view, args.fixed_length, args.seed)
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=False)
+    with (out / "run.log").open("x", encoding="utf-8", buffering=1) as file:
+        with redirect_stdout(Tee(sys.stdout, file)), redirect_stderr(Tee(sys.stderr, file)):
+            try:
+                execute(args, base, report, out)
+            except BaseException:
+                import traceback
+                traceback.print_exc()
+                raise
+    if not args.debug:
+        from src.training.evidence import code_sha
+        if code_sha(True) != json.loads((out / "run.json").read_text(encoding="utf-8"))["git_sha"]:
+            raise RuntimeError("Source changed during the run")
+    verify(out, sealing=True, smoke=args.debug)
+    print("SMOKE ONLY" if args.debug else "LOCAL VERIFIED. GitHub publication still required.")
 
 
 if __name__ == "__main__":
     main()
-

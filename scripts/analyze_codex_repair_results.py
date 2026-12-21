@@ -10,7 +10,7 @@
 用法：
     PYTHONPATH=code python scripts/analyze_codex_repair_results.py \
         --root results/SEED_LOSO \
-        --out docs/evidence/codex_repair_multiseed_stats.json
+        --out results/_audit/historical_recheck.json
 """
 from __future__ import annotations
 
@@ -19,6 +19,8 @@ import glob
 import json
 import os
 import re
+from pathlib import Path
+from scipy.optimize import brentq
 from collections import defaultdict
 
 import numpy as np
@@ -42,7 +44,7 @@ def load_groups(root: str):
     groups = defaultdict(dict)  # cfg -> seed -> metrics
     for p in sorted(glob.glob(os.path.join(root, "*codex_repair*/metrics.json"))):
         name = os.path.basename(os.path.dirname(p))
-        m = json.load(open(p, encoding="utf-8"))
+        m = json.loads(Path(p).read_text(encoding="utf-8"))
         if name.startswith("BADGFormer-codex_repair_seed"):
             cfg, seed = "default", int(name.rsplit("seed", 1)[1])
         else:
@@ -51,6 +53,10 @@ def load_groups(root: str):
                 print(f"[跳过] 未识别目录: {name}")
                 continue
             cfg, seed = mm.group("cfg"), int(mm.group("seed"))
+        if m.get("config", {}).get("debug") or m.get("kind") == "smoke":
+            continue
+        if set(m["per_subject"]) != set(SUBJECTS) or seed != m["seed"]:
+            raise ValueError(f"Incomplete or mismatched historical data: {name}")
         groups[cfg][seed] = m
     return groups
 
@@ -61,6 +67,12 @@ def subject_vector(ms: dict, key: str) -> np.ndarray:
         [[m["per_subject"][s][key] for s in SUBJECTS] for m in ms.values()],
         dtype=np.float64,
     )
+    if key == "acc":
+        n = 15 * len(str(next(iter(ms.values()))["config"]["sessions"]).split(","))
+        counts = np.rint(arr * n)
+        if np.max(np.abs(counts / n - arr)) > 0.000051:
+            raise ValueError("Cannot recover integer trial counts from historical ACC")
+        return counts.sum(0) / (len(ms) * n)
     return arr.mean(axis=0)
 
 
@@ -82,35 +94,77 @@ def holm(pvals: list[float]) -> list[float]:
     return adj.tolist()
 
 
+def paired_mde(n):
+    """Approximate sensitivity under paired t assumptions, not Wilcoxon power."""
+    critical = stats.t.ppf(.975, n-1)
+    def power(d):
+        dist = stats.nct(n-1, d*np.sqrt(n))
+        return dist.sf(critical) + dist.cdf(-critical)
+    return brentq(lambda d: power(d)-.8, 0., 5.)
+
+
 def pair_stats(vec_a, vec_b):
-    d = vec_a - vec_b
-    nz = d[d != 0]
-    if len(nz) >= 1:
-        try:
-            p = float(stats.wilcoxon(d, zero_method="wilcox").pvalue)
-        except ValueError:
-            p = float("nan")
-    else:
-        p = float("nan")
-    return {
-        "mean_diff": round(float(d.mean()), 4),
-        "std_diff": round(float(d.std(ddof=1)), 4),
-        "wins": int((d > 0).sum()),
-        "losses": int((d < 0).sum()),
-        "ties": int((d == 0).sum()),
-        "wilcoxon_p": None if np.isnan(p) else round(p, 6),
-        "cohen_dz": None if d.std(ddof=1) == 0 else round(float(d.mean() / d.std(ddof=1)), 3),
-        "bootstrap_ci95": [round(x, 4) for x in bootstrap_ci(d)],
-    }
+    # Round numerical subtraction noise only. Do not round reported inputs to 4 d.p.
+    d = np.round(np.asarray(vec_a) - np.asarray(vec_b), 14)
+    sd = float(d.std(ddof=1))
+    p = float(stats.wilcoxon(np.round(d, 12), zero_method="wilcox",
+                            alternative="two-sided", method="approx").pvalue) if np.any(d) else 1.
+    return dict(mean_diff=float(d.mean()), std_diff=sd, subject_differences=d.tolist(),
+                wins=int((d > 0).sum()), losses=int((d < 0).sum()), ties=int((d == 0).sum()),
+                wilcoxon_p=p, cohen_dz=float(d.mean()/sd) if sd > 1e-14 else None,
+                bootstrap_ci95=list(bootstrap_ci(d)), paired_t_mde_80=paired_mde(len(d))*sd)
+
+
+def comparisons(vectors, pairs):
+    result = {}
+    for key in ("acc", "macro_f1"):
+        values = [pair_stats(vectors[a][key], vectors[b][key]) for a, b in pairs]
+        for (a, b), data, adjusted in zip(pairs, values, holm([v["wilcoxon_p"] for v in values])):
+            data["holm_p"] = adjusted
+            result.setdefault(f"{a}-{b}", {})[key] = data
+    return result
+
+
+def recheck_summary(path):
+    """Bounded reconstruction, not recovery of missing predictions or full-precision F1."""
+    old = json.loads(Path(path).read_text(encoding="utf-8"))["configs"]
+    vectors = {}
+    for name in sorted({c for pair in PLANNED_PAIRS for c in pair}):
+        data = old[name]
+        if data["seeds"] != list(range(2024, 2029)):
+            raise ValueError("Historical seed set mismatch")
+        acc = np.asarray(data["subject_vec_acc"])
+        counts = np.rint(acc * 75)
+        if len(acc) != 15 or np.max(abs(counts/75-acc)) > .000101:
+            raise ValueError("Incompatible historical trial counts")
+        vectors[name] = dict(acc=(counts/75).tolist(), macro_f1=data["subject_vec_f1"],
+                             sd_seed_acc=float(np.std(data["per_seed_acc"], ddof=1)),
+                             sd_seed_f1=float(np.std(data["per_seed_f1"], ddof=1)))
+    return dict(source=Path(path).name, status="historical_summary_only",
+                limitations="ACC reconstructed at 75 trials per subject, F1 and seed SD from rounded vectors. "
+                            "Wilcoxon normal approximation. MDE paired t approximation, alpha .05.",
+                vectors=vectors, comparisons=comparisons(vectors, PLANNED_PAIRS))
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--root", default="results/SEED_LOSO")
-    ap.add_argument("--out", default="docs/evidence/codex_repair_multiseed_stats.json")
+    ap.add_argument("--out", default="results/_audit/historical_recheck.json")
+    ap.add_argument("--summary", help="Historical summary JSON only")
     args = ap.parse_args()
 
+    if args.summary:
+        if Path(args.out).resolve() == Path(args.summary).resolve():
+            ap.error("Do not overwrite historical evidence")
+        data = recheck_summary(args.summary)
+        Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.out).write_text(json.dumps(data, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+        for key, pair in data["comparisons"].items():
+            print(key, *(pair["acc"][k] for k in ("wins", "losses", "ties")))
+        return
     groups = load_groups(args.root)
+    if any(sorted(groups[c]) != list(range(2024, 2029)) for pair in PLANNED_PAIRS for c in pair):
+        ap.error("All six comparisons require R0-R4 and all five seeds. For old JSON use --summary")
     out = {"configs": {}, "comparisons": {}}
 
     for cfg in sorted(groups):
@@ -121,36 +175,22 @@ def main():
         out["configs"][cfg] = {
             "seeds": seeds,
             "n_seeds": len(seeds),
+            "sd_seed_acc": float(np.std([ms[s]["mean_acc"] for s in seeds], ddof=1)) if len(seeds)>1 else None,
+            "sd_seed_f1": float(np.std([ms[s]["mean_f1"] for s in seeds], ddof=1)) if len(seeds)>1 else None,
             "per_seed_acc": [ms[s]["mean_acc"] for s in seeds],
             "per_seed_f1": [ms[s]["mean_f1"] for s in seeds],
             "subject_mean_acc": round(float(acc_s.mean()), 4),
             "subject_std_acc": round(float(acc_s.std(ddof=1)), 4),
             "subject_mean_f1": round(float(f1_s.mean()), 4),
             "subject_std_f1": round(float(f1_s.std(ddof=1)), 4),
-            "subject_vec_acc": [round(float(x), 4) for x in acc_s],
-            "subject_vec_f1": [round(float(x), 4) for x in f1_s],
+            "subject_vec_acc": acc_s.tolist(),
+            "subject_vec_f1": f1_s.tolist(),
         }
 
-    # 只看 seed 集合相同的配置对（R0–R4 均为 5 seeds）
-    raw = []
-    for a, b in PLANNED_PAIRS:
-        if a not in groups or b not in groups or sorted(groups[a]) != sorted(groups[b]):
-            continue
-        raw.append((a, b))
-    pvals_acc = []
-    pvals_f1 = []
-    for a, b in raw:
-        sa = pair_stats(subject_vector(groups[a], "acc"), subject_vector(groups[b], "acc"))
-        sf = pair_stats(subject_vector(groups[a], "macro_f1"), subject_vector(groups[b], "macro_f1"))
-        out["comparisons"].setdefault(f"{a}-{b}", {})["acc"] = sa
-        out["comparisons"][f"{a}-{b}"]["macro_f1"] = sf
-        pvals_acc.append(sa["wilcoxon_p"] if sa["wilcoxon_p"] is not None else 1.0)
-        pvals_f1.append(sf["wilcoxon_p"] if sf["wilcoxon_p"] is not None else 1.0)
-    for (a, b), pa, pf in zip(raw, holm(pvals_acc), holm(pvals_f1)):
-        out["comparisons"][f"{a}-{b}"]["acc"]["holm_p"] = round(float(pa), 6)
-        out["comparisons"][f"{a}-{b}"]["macro_f1"]["holm_p"] = round(float(pf), 6)
-
-    os.makedirs(os.path.dirname(args.out), exist_ok=True)
+    vectors = {c: {key: subject_vector(ms, key) for key in ("acc", "macro_f1")}
+               for c, ms in groups.items()}
+    out["comparisons"] = comparisons(vectors, PLANNED_PAIRS)
+    Path(args.out).parent.mkdir(parents=True, exist_ok=True)
     with open(args.out, "w", encoding="utf-8") as f:
         json.dump(out, f, ensure_ascii=False, indent=2)
     print("wrote", args.out)

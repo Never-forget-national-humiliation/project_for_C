@@ -8,12 +8,12 @@
 包含：
     logits       (N_windows, num_classes)
     labels       (N_windows,)
-    trial_ids    (N_windows,)  # 例如 "3_1" = subject 3, trial 1
+    trial_ids    (N_windows,)  # subject_session_trial. Older subject_trial IDs require --legacy-session
 
 用法：
     python scripts/eval_libeer_trial_level.py \
         --run-dir /root/autodl-tmp/work/LibEER_run/result/DGCNN/seed_sub_independent_leave_one_out_val_setting \
-        --out results/SEED_LOSO/LibEER-DGCNN_seed2024/trial_metrics.json
+        --legacy-session 1 --out results/_audit/legacy_trial_metrics.json
 """
 import argparse
 import glob
@@ -29,7 +29,7 @@ def metrics_from_logits(logits, labels):
     preds = np.argmax(logits, axis=-1)
     return {
         "acc": float(accuracy_score(labels, preds)),
-        "macro_f1": float(f1_score(labels, preds, average="macro", zero_division=0)),
+        "macro_f1": float(f1_score(labels, preds, average="macro", labels=[0, 1, 2], zero_division=0)),
     }
 
 
@@ -49,9 +49,9 @@ def aggregate_trial(logits, labels, trial_ids):
     for tid in order:
         g = groups[tid]
         trial_logits.append(np.mean(np.stack(g["logits"], axis=0), axis=0))
-        # trial 内标签应一致；若不一致，取众数
-        vals, counts = np.unique(g["labels"], return_counts=True)
-        trial_labels.append(int(vals[np.argmax(counts)]))
+        if len(set(g["labels"])) != 1:
+            raise ValueError(f"Conflicting labels within {tid}")
+        trial_labels.append(g["labels"][0])
     return np.stack(trial_logits, axis=0), np.asarray(trial_labels, dtype=np.int64)
 
 
@@ -60,16 +60,22 @@ def main():
     ap.add_argument("--run-dir", required=True,
                     help="包含 fold*/test_predictions.npz 的目录")
     ap.add_argument("--out", required=True, help="输出 trial_metrics.json")
+    ap.add_argument("--legacy-session", type=int, choices=[1, 2, 3])
+    ap.add_argument("--sessions", default="1")
     args = ap.parse_args()
+    sessions = set(map(int, args.sessions.split(",")))
+    if args.legacy_session and sessions != {args.legacy_session}:
+        ap.error("Legacy prediction IDs support only a single explicitly selected session")
 
     files = sorted(glob.glob(os.path.join(args.run_dir, "fold*", "test_predictions.npz")))
     if not files:
         print(f"[错误] 没有找到 {args.run_dir}/fold*/test_predictions.npz")
         return 1
 
+    seen = set()
     per_fold = []
     for path in files:
-        d = np.load(path, allow_pickle=True)
+        d = np.load(path, allow_pickle=False)
         logits = np.asarray(d["logits"])
         labels = np.asarray(d["labels"])
         if labels.ndim == 2:
@@ -78,9 +84,18 @@ def main():
         labels = labels.astype(np.int64)
         trial_ids = np.asarray(d["trial_ids"]).astype(str)
         if logits.shape[0] != labels.shape[0] or logits.shape[0] != trial_ids.shape[0]:
-            print(f"[警告] 跳过长度不一致的 {path}")
-            continue
-
+            raise ValueError(f"Length mismatch: {path}")
+        if args.legacy_session:
+            trial_ids = np.asarray(["{}_{}_{}".format(s, args.legacy_session, t)
+                                    for s, t in (i.split("_") for i in trial_ids)])
+        ids = {tuple(map(int, i.split("_"))) for i in trial_ids}
+        subjects = {i[0] for i in ids}
+        if len(subjects) != 1 or seen & subjects or ids != {
+                (s, z, t) for s in subjects for z in sessions for t in range(1, 16)}:
+            raise ValueError(f"Bad subject/session/trial or repeated fold: {path}")
+        if logits.shape != (len(labels), 3) or not np.isfinite(logits).all():
+            raise ValueError("Expected finite, three-class window logits")
+        seen.update(subjects)
         win = metrics_from_logits(logits, labels)
         trial_logits, trial_labels = aggregate_trial(logits, labels, trial_ids)
         trial = metrics_from_logits(trial_logits, trial_labels)
@@ -97,9 +112,8 @@ def main():
               f"| window acc={win['acc']:.4f} f1={win['macro_f1']:.4f} "
               f"| trial acc={trial['acc']:.4f} f1={trial['macro_f1']:.4f}")
 
-    if not per_fold:
-        print("[错误] 没有可用的 fold 预测")
-        return 1
+    if seen != set(range(1, 16)):
+        raise ValueError("Incomplete LOSO predictions")
 
     def mean_std(key, sub):
         vals = [f[sub][key] for f in per_fold]
